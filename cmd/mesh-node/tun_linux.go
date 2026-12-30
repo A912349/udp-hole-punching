@@ -104,7 +104,11 @@ func configureTUN(name, ip string, prefix int, _ uint64) error {
 		}
 		return nil
 	}
-	if e = run("link", "set", "dev", name, "mtu", "1350", "up"); e != nil {
+	// The default TUN tx queue (500 packets) overflows in ~10 ms at a 50k pps
+	// fast-frame rate; kernel-side mesh0 TX drops then showed up as TCP
+	// retransmissions the receiver never saw. 10000 packets ride out ~200 ms
+	// of burst without meaningful memory cost.
+	if e = run("link", "set", "dev", name, "mtu", "1350", "txqueuelen", "10000", "up"); e != nil {
 		return e
 	}
 	if e = run("addr", "replace", fmt.Sprintf("%s/%d", ip, prefix), "dev", name); e != nil {
