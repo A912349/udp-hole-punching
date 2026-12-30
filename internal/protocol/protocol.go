@@ -111,8 +111,10 @@ func ParsePrivateDER(b []byte) (*Identity, error) {
 }
 func MarshalPrivateDER(i *Identity) ([]byte, error) { return x509.MarshalPKCS8PrivateKey(i.Private) }
 
-// SharedKey derives the symmetric peer key from the local and remote X25519 keys.
-func SharedKey(private *ecdh.PrivateKey, peerPublic string) ([]byte, error) {
+// ecdhSecret performs the raw X25519 exchange with a peer's serialized public
+// key. The two derived session keys below apply their own domain separation to
+// this secret, so the AEAD and the envelope MAC never share a key.
+func ecdhSecret(private *ecdh.PrivateKey, peerPublic string) ([]byte, error) {
 	b, err := B64Decode(peerPublic)
 	if err != nil {
 		return nil, err
@@ -129,10 +131,41 @@ func SharedKey(private *ecdh.PrivateKey, peerPublic string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return secret, nil
+}
+
+// SharedKey derives the symmetric peer key from the local and remote X25519 keys.
+func SharedKey(private *ecdh.PrivateKey, peerPublic string) ([]byte, error) {
+	secret, err := ecdhSecret(private, peerPublic)
+	if err != nil {
+		return nil, err
+	}
 	h := sha256.New()
 	h.Write([]byte("home-mesh-v1"))
 	h.Write(secret)
 	return h.Sum(nil), nil
+}
+
+// PeerKeys derives both per-peer session keys from one X25519 exchange: the
+// ChaCha20-Poly1305 key for the sealed data plane and the HMAC key that
+// authenticates the envelope/keepalive layer. There is deliberately no
+// network-wide key: every packet is bound to the identities of its two
+// endpoints, so a coordinator that drops a node from the directory cuts it off
+// from every peer without any further action.
+func PeerKeys(private *ecdh.PrivateKey, peerPublic string) (aeadKey, macKey []byte, err error) {
+	secret, err := ecdhSecret(private, peerPublic)
+	if err != nil {
+		return nil, nil, err
+	}
+	h := sha256.New()
+	h.Write([]byte("home-mesh-v1"))
+	h.Write(secret)
+	aeadKey = h.Sum(nil)
+	h.Reset()
+	h.Write([]byte("home-mesh-v1-mac"))
+	h.Write(secret)
+	macKey = h.Sum(nil)
+	return aeadKey, macKey, nil
 }
 
 // Seal encrypts data and returns its nonce, ciphertext, and authentication tag.
@@ -397,6 +430,13 @@ func DecodePacketReuse(data []byte, holder *PooledMAC) (Packet, error) {
 	if !hmac.Equal(tag, got) {
 		return Packet{}, fmt.Errorf("%w: authentication failed", ErrProtocol)
 	}
+	return parseEnvelopeFields(e)
+}
+
+// parseEnvelopeFields validates the decoded envelope map into a Packet. It is
+// the shared tail of the MAC-checked and plain decoders so both accept exactly
+// the same wire shapes.
+func parseEnvelopeFields(e map[string]any) (Packet, error) {
 	str := func(k string) (string, bool) { v, o := e[k].(string); return v, o }
 	num := func(k string) (int64, bool) { v, o := e[k].(float64); return int64(v), o }
 	typ, o1 := str("type")
@@ -411,6 +451,58 @@ func DecodePacketReuse(data []byte, holder *PooledMAC) (Packet, error) {
 		return Packet{}, fmt.Errorf("%w: unsupported packet", ErrProtocol)
 	}
 	return Packet{typ, src, dst, payload, id, int(ttl), ts}, nil
+}
+
+// PeekEnvelope extracts the routing fields of a JSON envelope without
+// authenticating anything. The receiver needs the source ID before it can pick
+// the per-peer MAC key, so this is the one deliberately untrusted parse on the
+// control path: every field it reports is re-validated (and the packet is
+// MAC-checked or sealed) before any of it is acted on.
+func PeekEnvelope(data []byte) (typ, src, dst string, err error) {
+	if len(data) > MaxDatagramSize {
+		return "", "", "", fmt.Errorf("%w: packet exceeds limit", ErrProtocol)
+	}
+	var e struct {
+		Type string `json:"type"`
+		Src  string `json:"src"`
+		Dst  string `json:"dst"`
+	}
+	if json.Unmarshal(data, &e) != nil {
+		return "", "", "", fmt.Errorf("%w: malformed packet", ErrProtocol)
+	}
+	return e.Type, e.Src, e.Dst, nil
+}
+
+// EncodePlainEnvelope serializes a packet without the envelope MAC. DATA
+// packets ride this form: their inner payload carries an end-to-end
+// ChaCha20-Poly1305 seal under the two endpoints' ECDH key, which authenticates
+// the content better than a mesh-shared key ever could, and superpeers relay
+// them by decrementing the TTL and forwarding the bytes untouched. A MAC over
+// the envelope would have to be re-computed per hop, which the relaying node
+// could not do without the endpoints' private keys.
+func EncodePlainEnvelope(p Packet) ([]byte, error) {
+	data, e := CanonicalJSON(p.envelope())
+	if e != nil {
+		return nil, e
+	}
+	if len(data) > MaxDatagramSize {
+		return nil, fmt.Errorf("%w: packet exceeds limit", ErrProtocol)
+	}
+	return data, nil
+}
+
+// DecodePlainEnvelope parses and validates an unauthenticated envelope. Callers
+// must only use it for packet types whose content carries its own end-to-end
+// seal (DATA); the envelope fields themselves are attacker-controlled.
+func DecodePlainEnvelope(data []byte) (Packet, error) {
+	if len(data) > MaxDatagramSize {
+		return Packet{}, fmt.Errorf("%w: packet exceeds limit", ErrProtocol)
+	}
+	var e map[string]any
+	if json.Unmarshal(data, &e) != nil {
+		return Packet{}, fmt.Errorf("%w: malformed packet", ErrProtocol)
+	}
+	return parseEnvelopeFields(e)
 }
 
 // ---------- Compact binary keepalive format (PING/PONG) ----------

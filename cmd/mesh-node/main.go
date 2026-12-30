@@ -295,6 +295,7 @@ type hexCache struct {
 type cachedKey struct {
 	public   string
 	key      []byte
+	macKey   []byte // per-peer HMAC key authenticating the envelope/keepalive layer
 	aead     cipher.AEAD
 	nonces   *protocol.NonceSequence
 	peerID   [16]byte
@@ -375,7 +376,6 @@ type node struct {
 	idBinary           [16]byte
 	packetPrefix       [4]byte
 	packetCounter      atomic.Uint64
-	key                []byte
 	conn               *net.UDPConn
 	connMu             sync.RWMutex
 	symmetricConnMu    sync.RWMutex
@@ -455,7 +455,6 @@ type node struct {
 	sendPool           sync.Pool
 	deliverQueues      []chan deliverFrame
 	deliverPool        sync.Pool
-	macPool            sync.Pool // reusable HMAC states for compact keepalive
 	fastPeerSnap       atomic.Pointer[peerSnap] // one-entry open-side cipher cache
 	stats              fastStats
 

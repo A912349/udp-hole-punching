@@ -121,6 +121,10 @@ func TestPingAllProbesUnconfirmedLANCandidate(t *testing.T) {
 	}
 	defer public.Close()
 	n.neighbors[peerID.ID] = &peer{ID: peerID.ID, Endpoint: public.LocalAddr().String(), lastLAN: lan}
+	// The keepalive authenticates per peer: the directory entry carries the
+	// probe target's public key so the MAC key can be derived.
+	n.dir[peerID.ID] = &peer{ID: peerID.ID, Public: peerID.Public}
+	mac := benchMACKey(t, id, peerID)
 
 	n.pingAll()
 
@@ -130,7 +134,7 @@ func TestPingAllProbesUnconfirmedLANCandidate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("no keepalive arrived at the LAN candidate: %v", err)
 	}
-	packet, err := protocol.DecodeCompact(buf[:length], n.key)
+	packet, err := protocol.DecodeCompact(buf[:length], mac)
 	if err != nil || packet.Type != "PING" || packet.Source != id.ID || packet.Destination != peerID.ID {
 		t.Fatalf("unexpected packet at LAN candidate: decode=%v packet=%+v", err, packet)
 	}
@@ -140,6 +144,10 @@ func TestPingAllProbesUnconfirmedLANCandidate(t *testing.T) {
 // to the same address, and none to the public endpoint.
 func TestPingAllSkipsDuplicateWhenLANConfirmed(t *testing.T) {
 	id, err := protocol.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerID, err := protocol.NewIdentity()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,8 +167,9 @@ func TestPingAllSkipsDuplicateWhenLANConfirmed(t *testing.T) {
 	n.pings = map[string]pingProbe{}
 	now := time.Now()
 	lan := copyUDPAddr(sink.LocalAddr().(*net.UDPAddr))
-	n.neighbors["peer"] = &peer{
-		ID: "peer", Endpoint: "93.0.0.1:40000",
+	n.dir[peerID.ID] = &peer{ID: peerID.ID, Public: peerID.Public}
+	n.neighbors[peerID.ID] = &peer{
+		ID: peerID.ID, Endpoint: "93.0.0.1:40000",
 		last: lan, lastLAN: lan, lastLANRX: now, lastPathLAN: true, lastRX: now, up: true,
 	}
 

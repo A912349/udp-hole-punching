@@ -441,7 +441,9 @@ func (n *node) establishSymmetricTransportOnce(relayID string, relay *peer, atte
 			}
 		}
 		burst := protocol.NewPacket("SYMMETRIC_BURST", n.id.ID, relayID, map[string]any{"session_id": sessionID})
-		encoded, err := protocol.EncodePacket(burst, n.key)
+		// The burst is addressed to the relay superpeer, so it authenticates with
+		// that peer's identity-derived MAC key like any other control packet.
+		encoded, err := n.encodeEnvelopeFor(relayID, burst)
 		if err != nil {
 			probe.Close()
 			continue
@@ -480,7 +482,7 @@ func (n *node) establishSymmetricTransportOnce(relayID string, relay *peer, atte
 			// lastRX after a successful scan and starts the same scan again.
 			n.touch(relayID, received.addr)
 			ack := protocol.NewPacket("HELLO_ACK", n.id.ID, relayID, map[string]any{"session_id": sessionID})
-			if encoded, err := protocol.EncodePacket(ack, n.key); err == nil {
+			if encoded, err := n.encodeEnvelopeFor(relayID, ack); err == nil {
 				_, _ = selected.WriteToUDP(encoded, received.addr)
 			}
 		case <-deadline.C:

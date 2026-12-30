@@ -37,8 +37,13 @@ func TestKeepaliveRepliesInKind(t *testing.T) {
 	for _, n := range []*node{a, b} {
 		n.seen = map[string]struct{}{}
 		n.pings = map[string]pingProbe{}
+		// The envelope layer authenticates per peer, so both sides need each
+		// other's directory entry to resolve the sender's MAC key.
 	}
+	a.dir[idB.ID] = &peer{ID: idB.ID, Public: idB.Public}
+	b.dir[idA.ID] = &peer{ID: idA.ID, Public: idA.Public}
 	a.neighbors[idB.ID] = &peer{ID: idB.ID, Endpoint: addrB.String()}
+	macAB := benchMACKey(t, idA, idB)
 	buffer := make([]byte, 4096)
 
 	// pingAll sends a compact PING to the neighbor.
@@ -51,7 +56,7 @@ func TestKeepaliveRepliesInKind(t *testing.T) {
 	if !protocol.IsCompact(buffer[:size]) {
 		t.Fatalf("pingAll sent %d bytes that are not compact-encoded", size)
 	}
-	ping, err := protocol.DecodeCompact(buffer[:size], a.key)
+	ping, err := protocol.DecodeCompact(buffer[:size], macAB)
 	if err != nil || ping.Type != "PING" || ping.Source != idA.ID || ping.Destination != idB.ID {
 		t.Fatalf("compact PING decode=%v packet=%+v", err, ping)
 	}
@@ -66,7 +71,7 @@ func TestKeepaliveRepliesInKind(t *testing.T) {
 	if !protocol.IsCompact(buffer[:size]) {
 		t.Fatalf("reply to a compact PING is not compact-encoded (%d bytes)", size)
 	}
-	pong, err := protocol.DecodeCompact(buffer[:size], b.key)
+	pong, err := protocol.DecodeCompact(buffer[:size], macAB)
 	if err != nil || pong.Type != "PONG" || pong.Payload["ping_id"] != ping.ID {
 		t.Fatalf("compact PONG decode=%v packet=%+v want ping_id=%s", err, pong, ping.ID)
 	}
@@ -76,7 +81,7 @@ func TestKeepaliveRepliesInKind(t *testing.T) {
 
 	// A legacy JSON PING still works and is answered in JSON.
 	jsonPing := protocol.NewPacket("PING", idB.ID, idA.ID, map[string]any{})
-	jsonEncoded, err := protocol.EncodePacket(jsonPing, b.key)
+	jsonEncoded, err := protocol.EncodePacket(jsonPing, macAB)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +94,7 @@ func TestKeepaliveRepliesInKind(t *testing.T) {
 	if protocol.IsCompact(buffer[:size]) || buffer[0] != '{' {
 		t.Fatalf("reply to a JSON PING must be JSON, got %d bytes starting %x", size, buffer[:2])
 	}
-	legacyPong, err := protocol.DecodePacket(buffer[:size], a.key)
+	legacyPong, err := protocol.DecodePacket(buffer[:size], macAB)
 	if err != nil || legacyPong.Type != "PONG" || legacyPong.Payload["ping_id"] != jsonPing.ID {
 		t.Fatalf("JSON PONG decode=%v packet=%+v want ping_id=%s", err, legacyPong, jsonPing.ID)
 	}
@@ -127,16 +132,19 @@ func TestHelloCompactCapability(t *testing.T) {
 		n.seen = map[string]struct{}{}
 		n.pings = map[string]pingProbe{}
 	}
+	a.dir[idB.ID] = &peer{ID: idB.ID, Public: idB.Public}
+	b.dir[idA.ID] = &peer{ID: idA.ID, Public: idA.Public}
 	a.neighbors[idB.ID] = &peer{ID: idB.ID, Endpoint: addrB.String()}
 	b.neighbors[idA.ID] = &peer{ID: idA.ID, Endpoint: addrA.String(), lastRX: time.Now()}
 	// The HELLO_ACK reply is routed through nextHop, which needs a usable hop.
 	b.routes[idA.ID] = idA.ID
+	macAB := benchMACKey(t, idA, idB)
 	buffer := make([]byte, 4096)
 
 	// 1. A JSON HELLO from a peer with no compact history is answered with a
 	// JSON HELLO_ACK: pre-compact nodes keep the exact pre-change behavior.
 	hello := protocol.NewPacket("HELLO", idA.ID, idB.ID, map[string]any{"public_key": idA.Public})
-	jsonEncoded, err := protocol.EncodePacket(hello, a.key)
+	jsonEncoded, err := protocol.EncodePacket(hello, macAB)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +157,7 @@ func TestHelloCompactCapability(t *testing.T) {
 	if protocol.IsCompact(buffer[:size]) || buffer[0] != '{' {
 		t.Fatalf("HELLO_ACK toward a JSON-only peer must be JSON, got %d bytes starting %x", size, buffer[:2])
 	}
-	jsonAck, err := protocol.DecodePacket(buffer[:size], b.key)
+	jsonAck, err := protocol.DecodePacket(buffer[:size], macAB)
 	if err != nil || jsonAck.Type != "HELLO_ACK" {
 		t.Fatalf("JSON HELLO_ACK decode=%v packet=%+v", err, jsonAck)
 	}
@@ -159,7 +167,7 @@ func TestHelloCompactCapability(t *testing.T) {
 	// A fresh packet keeps its own ID: replaying step 1's ID would be
 	// dropped by the duplicate filter before reaching the HELLO handler.
 	hello2 := protocol.NewPacket("HELLO", idA.ID, idB.ID, map[string]any{"public_key": idA.Public})
-	compactHello, err := protocol.EncodeCompact(hello2, a.key)
+	compactHello, err := protocol.EncodeCompact(hello2, macAB)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +180,7 @@ func TestHelloCompactCapability(t *testing.T) {
 	if !protocol.IsCompact(buffer[:size]) {
 		t.Fatalf("HELLO_ACK toward a compact peer must be compact, got %d bytes starting %x", size, buffer[:2])
 	}
-	compactAck, err := protocol.DecodeCompact(buffer[:size], b.key)
+	compactAck, err := protocol.DecodeCompact(buffer[:size], macAB)
 	if err != nil || compactAck.Type != "HELLO_ACK" || compactAck.Source != idB.ID || compactAck.Destination != idA.ID {
 		t.Fatalf("compact HELLO_ACK decode=%v packet=%+v", err, compactAck)
 	}
@@ -220,16 +228,15 @@ func TestHelloCompactCapability(t *testing.T) {
 	if !protocol.IsCompact(buffer[:size]) {
 		t.Fatalf("helloAll must send a compact HELLO to a capable peer, got %d bytes starting %x", size, buffer[:2])
 	}
-	sent, err := protocol.DecodeCompact(buffer[:size], a.key)
+	sent, err := protocol.DecodeCompact(buffer[:size], macAB)
 	if err != nil || sent.Type != "HELLO" || sent.Source != idA.ID || sent.Destination != idB.ID {
 		t.Fatalf("compact helloAll HELLO decode=%v packet=%+v", err, sent)
 	}
 }
 
-// encodeCompact and decodeCompact reuse HMAC states from the node's macPool
-// rather than building one per frame, so frames sent back to back must still
-// round-trip: a pooled state that kept an earlier frame's keyed halves would
-// break the tag on the second frame.
+// Consecutive frames toward one peer must each round-trip: every frame carries
+// its own MAC under the peer's identity-derived key, so a frame whose tag does
+// not match exactly its own bytes must fail to decode.
 func TestCompactReuseAcrossFrames(t *testing.T) {
 	idA, err := protocol.NewIdentity()
 	if err != nil {
@@ -251,18 +258,19 @@ func TestCompactReuseAcrossFrames(t *testing.T) {
 	defer connB.Close()
 	a := newBenchNode(idA, &benchTUN{}, netip.MustParseAddr("10.77.0.5"), connA)
 	b := newBenchNode(idB, &benchTUN{}, netip.MustParseAddr("10.77.0.6"), connB)
-	a.macPool.New = func() any { return protocol.NewPooledMAC(a.key) }
+	a.dir[idB.ID] = &peer{ID: idB.ID, Public: idB.Public}
+	b.dir[idA.ID] = &peer{ID: idA.ID, Public: idA.Public}
 	stamps := []int64{1, 2, 3}
 	for _, stamp := range stamps {
 		ping := protocol.NewPacket("PING", a.id.ID, b.id.ID, map[string]any{})
 		ping.Timestamp = stamp
-		encoded, e := a.encodeCompact(ping)
+		encoded, e := a.encodeCompactFor(b.id.ID, ping)
 		if e != nil {
-			t.Fatal("encodeCompact: ", e)
+			t.Fatal("encodeCompactFor: ", e)
 		}
-		back, e := a.decodeCompact(encoded)
+		back, _, e := b.decodeWirePacket(encoded)
 		if e != nil {
-			t.Fatalf("decodeCompact after stamp %d: %v packet=%+v", stamp, e, back)
+			t.Fatalf("decode after stamp %d: %v packet=%+v", stamp, e, back)
 		}
 		if back.Type != "PING" || back.Source != a.id.ID || back.Destination != b.id.ID {
 			t.Fatalf("round trip lost packet identity: %+v", back)

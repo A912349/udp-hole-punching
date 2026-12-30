@@ -46,6 +46,10 @@ func (s *server) adminNode(w http.ResponseWriter, r *http.Request) {
 	// Removal is permanent: ban the persistent identity so the node cannot
 	// simply re-register on its next restart. Unban via /v1/admin/revoked.
 	_, _ = s.db.Exec("INSERT INTO revoked_nodes(node_id,reason,revoked_at) VALUES(?,'removed via admin panel',?) ON CONFLICT(node_id) DO UPDATE SET reason=excluded.reason,revoked_at=excluded.revoked_at", id, time.Now().Unix())
+	// Drop the live control connection so the removal bites now, not at the
+	// node's next reconnect; the topology push below removes it from every
+	// peer's directory, which is what cuts it off from the data plane.
+	s.closeControlForNode(id)
 	_, _ = s.db.Exec("INSERT INTO audit_log(created_at,event,detail) VALUES(?,?,?)", time.Now().Unix(), "node_deleted", id)
 	_, _ = s.db.Exec("INSERT INTO audit_log(created_at,event,detail) VALUES(?,?,?)", time.Now().Unix(), "node_revoked", id)
 	s.broadcast("topology", "audit")

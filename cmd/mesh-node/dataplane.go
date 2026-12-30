@@ -224,10 +224,11 @@ func (n *node) sendDirect(packet protocol.Packet, endpoint string, observed *net
 		}
 	}
 	// Keepalives use the ~70-byte binary format; anything else (or a compact
-	// encoding failure) falls back to the JSON envelope.
-	encoded, err := n.encodeCompact(packet)
+	// encoding failure) falls back to the JSON envelope. Both forms authenticate
+	// with the destination peer's identity-derived MAC key.
+	encoded, err := n.encodeCompactFor(packet.Destination, packet)
 	if err != nil {
-		if encoded, err = n.encodePacket(packet); err != nil {
+		if encoded, err = n.encodeEnvelopeFor(packet.Destination, packet); err != nil {
 			return false
 		}
 	}
@@ -731,60 +732,27 @@ func (n *node) close() {
 	}
 	n.controlMu.Unlock()
 }
-// Compact keepalive frames reuse one network key, so the node keeps HMAC
-// states in macPool and hands one per frame to the compact codecs instead of
-// rebuilding a state, which costs about as much as the digest over the frame
-// itself. borrowMAC returns nil for nodes built by hand in tests, where there
-// is no factory to draw from; those callers pay a fresh state per frame.
-func (n *node) borrowMAC() *protocol.PooledMAC {
-	if n.macPool.New == nil {
-		return nil
+// The envelope/keepalive layer authenticates every frame with the MAC key of
+// the peer it travels to: that key derives from the X25519 identity exchange
+// between the two endpoints, so no network-wide key exists whose leak would
+// let one device impersonate any other. Envelope encoding happens at
+// control-plane rates (keepalives, HELLOs, the DATA wrapper), so a fresh HMAC
+// state per packet is negligible next to the fast path, which seals TUN frames
+// with its cached per-peer AEAD and is untouched by this layer.
+func (n *node) encodeEnvelopeFor(peerID string, p protocol.Packet) ([]byte, error) {
+	macKey, err := n.peerMACKey(peerID)
+	if err != nil {
+		return nil, err
 	}
-	box := n.macPool.Get()
-	holder, ok := box.(*protocol.PooledMAC)
-	if !ok {
-		return nil
-	}
-	return holder
+	return protocol.EncodePacketReuse(p, protocol.NewPooledMAC(macKey))
 }
 
-func (n *node) encodeCompact(p protocol.Packet) ([]byte, error) {
-	holder := n.borrowMAC()
-	if holder == nil {
-		return protocol.EncodeCompactReuse(p, protocol.NewPooledMAC(n.key))
+func (n *node) encodeCompactFor(peerID string, p protocol.Packet) ([]byte, error) {
+	macKey, err := n.peerMACKey(peerID)
+	if err != nil {
+		return nil, err
 	}
-	defer n.macPool.Put(holder)
-	return protocol.EncodeCompactReuse(p, holder)
-}
-
-func (n *node) decodeCompact(data []byte) (protocol.Packet, error) {
-	holder := n.borrowMAC()
-	if holder == nil {
-		return protocol.DecodeCompactReuse(data, protocol.NewPooledMAC(n.key))
-	}
-	defer n.macPool.Put(holder)
-	return protocol.DecodeCompactReuse(data, holder)
-}
-
-// encodePacket and decodePacket put the JSON envelope's HMAC state on the same
-// macPool the compact helpers use: a provider wire repeats one network key,
-// so rebuilding the keyed state per packet is the cost this path avoids.
-func (n *node) encodePacket(p protocol.Packet) ([]byte, error) {
-	holder := n.borrowMAC()
-	if holder == nil {
-		return protocol.EncodePacketReuse(p, protocol.NewPooledMAC(n.key))
-	}
-	defer n.macPool.Put(holder)
-	return protocol.EncodePacketReuse(p, holder)
-}
-
-func (n *node) decodePacket(datagram []byte) (protocol.Packet, error) {
-	holder := n.borrowMAC()
-	if holder == nil {
-		return protocol.DecodePacketReuse(datagram, protocol.NewPooledMAC(n.key))
-	}
-	defer n.macPool.Put(holder)
-	return protocol.DecodePacketReuse(datagram, holder)
+	return protocol.EncodeCompactReuse(p, protocol.NewPooledMAC(macKey))
 }
 
 func (n *node) handleDatagram(datagram []byte, address *net.UDPAddr) {
@@ -796,15 +764,11 @@ func (n *node) handleDatagram(datagram []byte, address *net.UDPAddr) {
 	n.stats.controlRxBytes.Add(uint64(len(datagram) + 28)) // IPv4 + UDP overhead.
 	var p protocol.Packet
 	var e error
-	if protocol.IsCompact(datagram) {
-		p, e = n.decodeCompact(datagram)
-	} else {
-		p, e = n.decodePacket(datagram)
-	}
+	var compact bool
+	p, compact, e = n.decodeWirePacket(datagram)
 	if e != nil || !n.remember(p.ID) {
 		return
 	}
-	compact := protocol.IsCompact(datagram)
 	if compact {
 		switch p.Type {
 		case "PING", "PONG", "HELLO", "HELLO_ACK":
@@ -819,9 +783,23 @@ func (n *node) handleDatagram(datagram []byte, address *net.UDPAddr) {
 		n.touch(p.Source, address)
 	}
 	if p.Destination != n.id.ID {
-		if n.c.role == "superpeer" {
-			if q, e := p.DecTTL(); e == nil {
-				n.send(q)
+		// Only DATA may be relayed. Its content carries an end-to-end seal under
+		// the two endpoints' ECDH key, so a superpeer forwards the envelope
+		// untouched (TTL aside) and the receiver authenticates the origin itself.
+		// Every other type is authenticated per hop and addressed to one node;
+		// forwarding it would mean re-sealing an identity the relay does not hold.
+		// The envelope carries no MAC, so the relay also checks the source is
+		// still in the coordinator's directory: a stranger — or a node the
+		// coordinator just revoked and dropped from every directory — must not
+		// be able to push forged envelopes through the relay.
+		if n.c.role == "superpeer" && p.Type == "DATA" {
+			n.mu.RLock()
+			_, known := n.dir[p.Source]
+			n.mu.RUnlock()
+			if known {
+				if q, e := p.DecTTL(); e == nil {
+					n.send(q)
+				}
 			}
 		}
 		return

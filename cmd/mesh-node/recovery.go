@@ -20,7 +20,7 @@ func (n *node) speaksCompactHello(id string) bool {
 	return peer != nil && time.Now().Before(peer.compactHelloUntil)
 }
 func (n *node) sendCompact(packet protocol.Packet, address *net.UDPAddr) {
-	encoded, err := n.encodeCompact(packet)
+	encoded, err := n.encodeCompactFor(packet.Destination, packet)
 	if err != nil {
 		n.sendToAddress(packet, address)
 		return
@@ -156,7 +156,12 @@ func (n *node) broadcastLANDiscovery() {
 	}
 	port := n.currentUDPConn().LocalAddr().(*net.UDPAddr).Port
 	p := protocol.NewPacket("LAN_DISCOVERY", n.id.ID, "", map[string]any{"udp_port": port})
-	b, err := n.encodePacket(p)
+	// LAN_DISCOVERY is a broadcast to receivers the sender cannot name, so it
+	// cannot carry a per-peer MAC. That is acceptable because nothing is acted
+	// on trust alone: the sender must already be a known peer, candidates that
+	// land on a published NAT endpoint are rejected, and a candidate only becomes
+	// the path once real traffic confirms it via touch().
+	b, err := protocol.EncodePlainEnvelope(p)
 	if err != nil {
 		return
 	}
@@ -213,7 +218,7 @@ func (n *node) lanDiscoveryLoop(ctx context.Context, conn *net.UDPConn) {
 			n.debugf("LAN discovery receive failed: %v", err)
 			continue
 		}
-		packet, err := n.decodePacket(buffer[:length])
+		packet, err := protocol.DecodePlainEnvelope(buffer[:length])
 		if err != nil || packet.Type != "LAN_DISCOVERY" || packet.Source == n.id.ID {
 			continue
 		}

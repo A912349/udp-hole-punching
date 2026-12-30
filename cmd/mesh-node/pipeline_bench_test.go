@@ -36,7 +36,6 @@ func newBenchNode(id *protocol.Identity, tun *benchTUN, meshIP netip.Addr, conn 
 		c:         config{role: "client", bind: "127.0.0.1"},
 		id:        id,
 		idBinary:  idBinary,
-		key:       make([]byte, 32),
 		conn:      conn,
 		dir:       map[string]*peer{},
 		neighbors: map[string]*peer{},
@@ -55,7 +54,7 @@ func newBenchNode(id *protocol.Identity, tun *benchTUN, meshIP netip.Addr, conn 
 
 // wireNodes makes a and b direct neighbors with a precomputed shared cipher.
 func wireNodes(ctx context.Context, a, b *node, addrA, addrB *net.UDPAddr) {
-	key, _ := protocol.SharedKey(a.id.Private, b.id.Public)
+	key, macKey, _ := protocol.PeerKeys(a.id.Private, b.id.Public)
 	aead, _ := protocol.NewAEAD(key)
 	aNonces, _ := protocol.NewNonceSequence()
 	bNonces, _ := protocol.NewNonceSequence()
@@ -72,6 +71,7 @@ func wireNodes(ctx context.Context, a, b *node, addrA, addrB *net.UDPAddr) {
 		self.sharedKeys[other.id.ID] = cachedKey{
 			public:   other.id.Public,
 			key:      key,
+			macKey:   macKey,
 			aead:     aead,
 			nonces:   nonces,
 			peerID:   peerID,
@@ -84,6 +84,17 @@ func wireNodes(ctx context.Context, a, b *node, addrA, addrB *net.UDPAddr) {
 	}
 	wire(a, b, addrB, aNonces)
 	wire(b, a, addrA, bNonces)
+}
+
+// benchMACKey derives the envelope MAC key two test nodes share through their
+// identity exchange. The key is symmetric: either side computes the same bytes.
+func benchMACKey(t *testing.T, a, b *protocol.Identity) []byte {
+	t.Helper()
+	_, mac, err := protocol.PeerKeys(a.Private, b.Public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mac
 }
 
 // BenchmarkTwoNodeDataPlane pumps fixed-size IP packets from node A through

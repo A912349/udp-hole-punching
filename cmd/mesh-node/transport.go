@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -189,8 +188,9 @@ func (n *node) register() error {
 	if out.Token != "" {
 		n.c.token = out.Token
 		n.c.inviteToken = ""
-		k := sha256.Sum256([]byte(out.Token))
-		n.key = k[:]
+		// The credential is control-plane only: data-plane authentication derives
+		// from the node's persistent identity keys via the coordinator directory,
+		// so rotating or revoking a token never changes how peers seal traffic.
 		persisted := n.c
 		persisted.role = n.requestedRole
 		// n.c.nat contains the result of the latest automatic detection.

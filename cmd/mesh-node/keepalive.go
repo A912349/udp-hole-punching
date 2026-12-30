@@ -213,7 +213,7 @@ func (n *node) awaitSymmetricHello(conn *net.UDPConn, relayID, sessionID string,
 	if err != nil {
 		return
 	}
-	packet, err := n.decodePacket(buffer[:length])
+	packet, _, err := n.decodeWirePacket(buffer[:length])
 	if err != nil || packet.Type != "HELLO" || packet.Source != relayID || packet.Destination != n.id.ID || payloadString(packet, "session_id") != sessionID {
 		return
 	}
@@ -315,6 +315,55 @@ func (n *node) peerKey(id string) ([]byte, *peer, error) {
 	return cached.key, p, e
 }
 
+// peerMACKey resolves the envelope authentication key of a peer. A peer the
+// node has never seen (or the coordinator dropped from the directory, e.g. a
+// revoked one) has no key, and callers must drop its packets.
+func (n *node) peerMACKey(id string) ([]byte, error) {
+	cached, _, e := n.peerCrypto(id)
+	return cached.macKey, e
+}
+
+// decodeWirePacket authenticates and parses one control-plane datagram. The
+// wire key is chosen per sender from the directory, so an unauthenticated peek
+// at the envelope headers is the only untrusted step: everything downstream
+// (MAC verification or the inner DATA seal) decides whether the packet is real.
+// DATA and LAN_DISCOVERY ride without an envelope MAC by design — DATA content
+// is sealed end-to-end between its two endpoints and LAN_DISCOVERY is a
+// broadcast whose receivers are unknown to the sender; their adoption rules
+// (peer must exist, NAT-endpoint filter, touch() confirmation) stay the gate.
+func (n *node) decodeWirePacket(datagram []byte) (p protocol.Packet, compact bool, err error) {
+	if protocol.IsCompact(datagram) {
+		// The compact format is fixed-width: the source ID sits at a known offset,
+		// so the key lookup needs no JSON parse at all.
+		if len(datagram) < 18 {
+			return protocol.Packet{}, true, fmt.Errorf("%w: truncated compact frame", protocol.ErrProtocol)
+		}
+		src := hex.EncodeToString(datagram[2:18])
+		macKey, e := n.peerMACKey(src)
+		if e != nil {
+			return protocol.Packet{}, true, e
+		}
+		p, e := protocol.DecodeCompactReuse(datagram, protocol.NewPooledMAC(macKey))
+		return p, true, e
+	}
+	typ, src, _, e := protocol.PeekEnvelope(datagram)
+	if e != nil {
+		return protocol.Packet{}, false, e
+	}
+	switch typ {
+	case "DATA", "LAN_DISCOVERY":
+		p, e := protocol.DecodePlainEnvelope(datagram)
+		return p, false, e
+	default:
+		macKey, e := n.peerMACKey(src)
+		if e != nil {
+			return protocol.Packet{}, false, e
+		}
+		p, e := protocol.DecodePacketReuse(datagram, protocol.NewPooledMAC(macKey))
+		return p, false, e
+	}
+}
+
 // peerCrypto returns the cached AEAD material for a peer under a single read
 // lock. The common fast path -- an entry that still matches the peer's current
 // public key -- holds n.mu.RLock() exactly once; the symmetric-key derivation
@@ -333,7 +382,11 @@ func (n *node) peerCrypto(id string) (cachedKey, *peer, error) {
 	if p == nil {
 		return cached, nil, errors.New("unknown peer")
 	}
-	k, e := protocol.SharedKey(n.id.Private, p.Public)
+	// One X25519 exchange derives both session keys: the AEAD key sealing the
+	// data plane and the HMAC key authenticating the envelope/keepalive layer.
+	// There is no network-wide key to leak, and a node the coordinator removed
+	// from the directory has no entry here, so every peer stops authenticating it.
+	k, mac, e := protocol.PeerKeys(n.id.Private, p.Public)
 	if e == nil {
 		decodedID, decodeErr := hex.DecodeString(id)
 		if decodeErr != nil || len(decodedID) != 16 {
@@ -352,7 +405,7 @@ func (n *node) peerCrypto(id string) (cachedKey, *peer, error) {
 		n.mu.Lock()
 
 		n.sharedKeys[id] = cachedKey{
-			public: p.Public, key: k, aead: aead, nonces: nonces, peerID: peerID,
+			public: p.Public, key: k, macKey: mac, aead: aead, nonces: nonces, peerID: peerID,
 			openAAD:  []byte(id + ":" + n.id.ID),
 			sealAAD:  []byte(n.id.ID + ":" + id),
 			hexCache: hexCache{selfHex: n.id.ID, peerHex: id}, // pre-computed for fast path

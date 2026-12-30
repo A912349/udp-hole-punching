@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -338,7 +337,6 @@ func newNode(c config) (*node, error) {
 		}
 	}
 	configureUDPSocket(conn)
-	k := sha256.Sum256([]byte(c.token))
 	applyTimingsForRole(c.role)
 	n := &node{
 		c:               c,
@@ -346,7 +344,6 @@ func newNode(c config) (*node, error) {
 		requestedNAT:    c.nat,
 		id:              id,
 		idBinary:        idBinary,
-		key:             k[:],
 		conn:            conn,
 		symmetricConns:  make(map[string]*net.UDPConn, 4),
 		receiveSockets:  make(map[*net.UDPConn]struct{}, 4),
@@ -387,9 +384,6 @@ func newNode(c config) (*node, error) {
 		return nil, fmt.Errorf("initialize packet ID sequence: %w", e)
 	}
 	n.sendPool.New = func() any { return make([]byte, maxFastFrame) }
-	// Compact keepalive frames reuse HMAC states (see encodeCompact), and the
-	// factory builds states that already know this node's network key.
-	n.macPool.New = func() any { return protocol.NewPooledMAC(n.key) }
 	for _, v := range c.allows {
 		if v != "" {
 			if len(n.allow) == 1 {

@@ -22,7 +22,6 @@ func routeTestNode(t *testing.T) (n *node, primary, backup, dest string) {
 	self, primary, backup, dest := newID(), newID(), newID(), newID()
 	n = &node{
 		id:         &protocol.Identity{ID: self},
-		key:        []byte("unit-test-network-key"),
 		dir:        map[string]*peer{},
 		neighbors:  map[string]*peer{},
 		routes:     map[string]string{},

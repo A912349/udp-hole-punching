@@ -14,6 +14,10 @@ func TestHelloSkipsHealthyPeerButKeepsPing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	neighborID, err := protocol.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -25,9 +29,13 @@ func TestHelloSkipsHealthyPeerButKeepsPing(t *testing.T) {
 	}
 	defer remote.Close()
 	n := newBenchNode(id, &benchTUN{}, netip.MustParseAddr("10.77.0.5"), conn)
-	neighbor := &peer{ID: "neighbor", Endpoint: remote.LocalAddr().String(), last: remote.LocalAddr(), lastRX: time.Now()}
+	// The envelope layer authenticates per peer, so the neighbor needs a real
+	// identity in the directory for the node to resolve its MAC key.
+	n.dir[neighborID.ID] = &peer{ID: neighborID.ID, Public: neighborID.Public}
+	neighbor := &peer{ID: neighborID.ID, Endpoint: remote.LocalAddr().String(), last: remote.LocalAddr(), lastRX: time.Now()}
 	n.neighbors[neighbor.ID] = neighbor
 	n.pings = make(map[string]pingProbe)
+	mac := benchMACKey(t, id, neighborID)
 	n.helloAll()
 	// PING is still sent with no added delay. It must be the first datagram,
 	// proving helloAll did not enqueue an unnecessary HELLO for a healthy peer.
@@ -40,9 +48,17 @@ func TestHelloSkipsHealthyPeerButKeepsPing(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		packet, err := protocol.DecodePacket(buffer[:size], n.key)
-		if err != nil || packet.Type != want {
-			t.Fatalf("packet type=%q err=%v, want %s", packet.Type, err, want)
+		var packet protocol.Packet
+		var decodeErr error
+		// A real neighbor ID lets the keepalive ride the compact binary format;
+		// decode whichever form the sender picked.
+		if protocol.IsCompact(buffer[:size]) {
+			packet, decodeErr = protocol.DecodeCompact(buffer[:size], mac)
+		} else {
+			packet, decodeErr = protocol.DecodePacket(buffer[:size], mac)
+		}
+		if decodeErr != nil || packet.Type != want {
+			t.Fatalf("packet type=%q err=%v, want %s", packet.Type, decodeErr, want)
 		}
 	}
 	readType("PING")

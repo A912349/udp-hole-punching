@@ -80,15 +80,21 @@ func (n *node) sendToAddress(packet protocol.Packet, address *net.UDPAddr) {
 	_, _ = conn.WriteToUDP(encoded, address)
 }
 func (n *node) encodePacketForPeer(packet protocol.Packet) ([]byte, error) {
+	// DATA rides without an envelope MAC: its inner payload is sealed
+	// end-to-end between the two endpoints, and superpeers relay it untouched.
+	switch packet.Type {
+	case "DATA", "LAN_DISCOVERY":
+		return protocol.EncodePlainEnvelope(packet)
+	}
 	if packet.TTL == protocol.DefaultTTL &&
 		(packet.Type == "HELLO" || packet.Type == "HELLO_ACK") &&
 		payloadString(packet, "session_id") == "" &&
 		n.speaksCompactHello(packet.Destination) {
-		if encoded, err := n.encodeCompact(packet); err == nil {
+		if encoded, err := n.encodeCompactFor(packet.Destination, packet); err == nil {
 			return encoded, nil
 		}
 	}
-	return n.encodePacket(packet)
+	return n.encodeEnvelopeFor(packet.Destination, packet)
 }
 func (n *node) markCompactHello(id string) {
 	n.mu.Lock()

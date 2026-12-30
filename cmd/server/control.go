@@ -126,6 +126,25 @@ func (s *server) registeredControlID(client *controlClient) string {
 	return s.controls[client]
 }
 
+// closeControlForNode drops a node's live control connections. Revoking a node
+// must take effect immediately: without this, its half-open websocket would
+// keep answering topology pushes until the idle timeout, and the admin action
+// would only bite on the node's next reconnect.
+func (s *server) closeControlForNode(nodeID string) {
+	s.controlMu.Lock()
+	var stale []*controlClient
+	for client, id := range s.controls {
+		if id == nodeID {
+			stale = append(stale, client)
+			delete(s.controls, client)
+		}
+	}
+	s.controlMu.Unlock()
+	for _, client := range stale {
+		_ = client.c.Close()
+	}
+}
+
 func (s *server) sendControlEvent(nodeID string, frame controlFrame) bool {
 	s.controlMu.Lock()
 	targets := make([]*controlClient, 0, 2)
