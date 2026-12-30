@@ -107,7 +107,16 @@ func (n *node) applyTopology(t topology) {
 		p := v
 		p.discovered = time.Now()
 		if q := old[p.ID]; q != nil {
-			p.last = q.last
+			// A changed declared endpoint means the peer re-registered from a
+			// different address. A cached observed address that is not the
+			// separately-probed LAN target belongs to the old mapping and is
+			// stale: drop it so DATA and keepalives immediately target the fresh
+			// endpoint. touch() re-learns the observed address from the peer's
+			// next packet either way.
+			onLAN := q.last != nil && q.lastLAN != nil && q.last.String() == q.lastLAN.String()
+			if q.Endpoint == p.Endpoint || onLAN {
+				p.last = q.last
+			}
 			p.lastRX = q.lastRX
 			p.up = q.up
 			p.discovered = q.discovered

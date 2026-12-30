@@ -169,7 +169,7 @@ func (n *node) pingAll() {
 	n.mu.RLock()
 	targets := make([]pingTarget, 0, len(n.neighbors))
 	for id, peer := range n.neighbors {
-		target := pingTarget{id: id, endpoint: peer.Endpoint}
+		target := pingTarget{id: id, endpoint: peer.Endpoint, degraded: !n.usable(peer)}
 		if observed, ok := peer.last.(*net.UDPAddr); ok {
 			target.observed = &net.UDPAddr{IP: append(net.IP(nil), observed.IP...), Port: observed.Port, Zone: observed.Zone}
 		}
@@ -193,7 +193,16 @@ func (n *node) pingAll() {
 		if target.lan != nil && (target.observed == nil || target.lan.String() != target.observed.String()) {
 			n.sendDirect(p, "", target.lan)
 		}
-		if !n.sendDirect(p, target.endpoint, target.observed) {
+		// A peer silent for linkTimeout most likely re-bound to a new address
+		// (mobile CGNAT, network switch). Probe the coordinator's declared
+		// endpoint instead of the stale observed one, so it is rediscovered
+		// within a single ping interval rather than waiting for the slow helloAll
+		// round or for its own keepalive to happen to reach us.
+		probe := target.observed
+		if target.degraded {
+			probe = nil
+		}
+		if !n.sendDirect(p, target.endpoint, probe) {
 			// Do not wait for the next linkHealth tick when the socket cannot
 			// even send the probe. This used to leave a dead edge without any
 			// retry until another, unrelated state transition occurred.

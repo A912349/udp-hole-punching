@@ -817,6 +817,9 @@ type pingTarget struct {
 	endpoint string
 	observed *net.UDPAddr
 	lan      *net.UDPAddr // unconfirmed LAN candidate to re-probe
+	// degraded marks a peer silent for linkTimeout: its observed address is
+	// stale, so the probe must target the declared endpoint instead.
+	degraded bool
 }
 
 // sendDirect bypasses mesh routing. Keepalive RTT is a measurement of a
