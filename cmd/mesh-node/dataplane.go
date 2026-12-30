@@ -434,7 +434,11 @@ func (n *node) startDeliverWorker(ctx context.Context) {
 	n.deliverQueues = make([]chan deliverFrame, workers)
 	n.deliverPool.New = func() any { return make([]byte, maxTUN) }
 	for i := range n.deliverQueues {
-		queue := make(chan deliverFrame, fastQueueSize/workers)
+		// Per-flow queues preserve packet order inside a flow while different
+		// flows drain on different workers. A dedicated depth (not the shared
+		// fast-queue budget split by worker count) keeps single-flow bursts
+		// absorbable even when several workers are configured.
+		queue := make(chan deliverFrame, deliverQueueSize)
 		n.deliverQueues[i] = queue
 		go func() {
 			for {

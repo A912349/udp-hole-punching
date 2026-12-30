@@ -13,8 +13,10 @@ import (
 )
 
 // A small batch amortizes recvmmsg overhead without keeping a large burst in
-// userspace while the node is handling earlier packets.
-const udpReceiveBatchSize = 32
+// userspace while the node is handling earlier packets. 64 datagrams keep the
+// syscall share of a hot receive modest without growing the per-socket buffer
+// set beyond what the batch reader already pins.
+const udpReceiveBatchSize = 64
 
 type linuxUDPBatchReader struct {
 	conn      *ipv4.PacketConn

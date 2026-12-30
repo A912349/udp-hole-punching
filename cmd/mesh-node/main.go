@@ -88,10 +88,18 @@ const (
 	fastHeader               = 49
 	maxTUN                   = 1350
 	fastBatchSize            = 32
-	fastQueueSize            = 1024
+	// Queue depths size the burst absorption of the receive path. A single
+	// high-rate flow is delivered by one worker in flow order, so any brownout
+	// (GC pause, lock holder, scheduler hiccup) backs the per-flow queue up;
+	// a 1024-slot queue overflowed within ~20 ms of a 50k pps burst and dropped
+	// the tail. 4096 slots ride out ~80 ms of net ingress at that rate.
+	fastQueueSize            = 4096
+	deliverQueueSize         = 4096
 	udpSendBatchSize         = 32
 	udpSendQueueSize         = 256
-	udpSocketBufferSize      = 4 << 20
+	// 4 MiB held ~65 ms of a 50k pps fast-frame stream; a receiver that stalls
+	// briefly lost datagrams in the kernel before userspace ever saw them.
+	udpSocketBufferSize      = 16 << 20
 	fastSeenCapacity         = 10000
 	lanDiscoveryPort         = 37777
 	fastSeenShards           = 64
