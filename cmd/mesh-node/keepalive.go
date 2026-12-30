@@ -373,9 +373,15 @@ func (n *node) decodeWirePacket(datagram []byte) (p protocol.Packet, compact boo
 func (n *node) peerCrypto(id string) (cachedKey, *peer, error) {
 	n.mu.RLock()
 	p := n.dir[id]
-	if cached, ok := n.sharedKeys[id]; ok && cached.public == p.Public {
-		n.mu.RUnlock()
-		return cached, p, nil
+	// The cached entry can outlive the directory entry: a peer the coordinator
+	// dropped (or a key rotation that re-registered it) leaves sharedKeys[id]
+	// populated while n.dir[id] goes nil. Checking the cache before the nil
+	// test dereferenced p.Public and panicked the whole node mid-encode.
+	if p != nil {
+		if cached, ok := n.sharedKeys[id]; ok && cached.public == p.Public {
+			n.mu.RUnlock()
+			return cached, p, nil
+		}
 	}
 	n.mu.RUnlock()
 	var cached cachedKey
