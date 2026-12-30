@@ -350,6 +350,7 @@ func newNode(c config) (*node, error) {
 		dir:             make(map[string]*peer, 8),
 		pendingLAN:      make(map[string]*net.UDPAddr, 4),
 		neighbors:       make(map[string]*peer, 8),
+		peerAES:         make(map[string]bool, 8),
 		routes:          make(map[string]string, 8),
 		altRoutes:       make(map[string]string, 8),
 		meshNodes:       make(map[netip.Addr]string, 16),

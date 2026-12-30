@@ -61,6 +61,7 @@ func newBenchNode(id *protocol.Identity, tun *benchTUN, meshIP netip.Addr, conn 
 		meshNodes: map[netip.Addr]string{},
 		// fastSeen/fastSeenRing are lazily allocated per shard on first use.
 		sharedKeys: map[string]cachedKey{},
+		peerAES:    map[string]bool{},
 		tun:        tun,
 		startedAt:  time.Now(),
 	}

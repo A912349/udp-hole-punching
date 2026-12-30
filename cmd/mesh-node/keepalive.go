@@ -373,6 +373,7 @@ func (n *node) decodeWirePacket(datagram []byte) (p protocol.Packet, compact boo
 func (n *node) peerCrypto(id string) (cachedKey, *peer, error) {
 	n.mu.RLock()
 	p := n.dir[id]
+	aesCapable := n.peerAES[id]
 	// The cached entry can outlive the directory entry: a peer the coordinator
 	// dropped (or a key rotation that re-registered it) leaves sharedKeys[id]
 	// populated while n.dir[id] goes nil. Checking the cache before the nil
@@ -400,7 +401,13 @@ func (n *node) peerCrypto(id string) (cachedKey, *peer, error) {
 		}
 		var peerID [16]byte
 		copy(peerID[:], decodedID)
-		aead, cipherErr := protocol.NewAEAD(k)
+		// AES-GCM only when this node and the peer both have hardware AES; the
+		// suite is symmetric, and ChaCha20-Poly1305 is the fallback otherwise.
+		suite := protocol.SuiteChaCha
+		if aesCapable && hwAES {
+			suite = protocol.SuiteAESGCM
+		}
+		aead, cipherErr := protocol.NewAEADForSuite(k, suite)
 		if cipherErr != nil {
 			return cached, nil, cipherErr
 		}
@@ -411,7 +418,7 @@ func (n *node) peerCrypto(id string) (cachedKey, *peer, error) {
 		n.mu.Lock()
 
 		n.sharedKeys[id] = cachedKey{
-			public: p.Public, key: k, macKey: mac, aead: aead, nonces: nonces, peerID: peerID,
+			public: p.Public, key: k, macKey: mac, aead: aead, suite: suite, nonces: nonces, peerID: peerID,
 			openAAD:  []byte(id + ":" + n.id.ID),
 			sealAAD:  []byte(n.id.ID + ":" + id),
 			hexCache: hexCache{selfHex: n.id.ID, peerHex: id}, // pre-computed for fast path
@@ -421,6 +428,27 @@ func (n *node) peerCrypto(id string) (cachedKey, *peer, error) {
 	}
 	return cached, p, e
 }
+
+// setPeerAesCapable records whether a peer advertised hardware AES and, when
+// that flips the negotiated data-plane suite, drops the cached AEAD so the next
+// peerCrypto call re-derives it with the new cipher. HELLO/HELLO_ACK call this;
+// the suite (peerAES[id] && hwAES) is symmetric on both endpoints.
+func (n *node) setPeerAesCapable(id string, capable bool) {
+	n.mu.Lock()
+	prev := n.peerAES[id]
+	n.peerAES[id] = capable
+	changed := (prev && hwAES) != (capable && hwAES)
+	if changed {
+		delete(n.sharedKeys, id)
+	}
+	n.mu.Unlock()
+	if changed {
+		// The receive hot path may still hold the old cipher in its one-peer
+		// snapshot; clearing it forces a re-lookup through peerCrypto.
+		n.fastPeerSnap.Store(nil)
+	}
+}
+
 func (n *node) peerAEAD(id string) (cipher.AEAD, []byte, error) {
 	cached, _, e := n.peerCrypto(id)
 	if e != nil {

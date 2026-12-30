@@ -305,6 +305,7 @@ type cachedKey struct {
 	key      []byte
 	macKey   []byte // per-peer HMAC key authenticating the envelope/keepalive layer
 	aead     cipher.AEAD
+	suite    protocol.Suite // negotiated data-plane AEAD: ChaCha20-Poly1305 or AES-GCM
 	nonces   *protocol.NonceSequence
 	peerID   [16]byte
 	openAAD  []byte
@@ -429,6 +430,7 @@ type node struct {
 	routeMu            sync.Mutex
 	dir                map[string]*peer
 	neighbors          map[string]*peer
+	peerAES            map[string]bool // peer's hardware-AES capability from HELLO; data suite = peerAES[id] && hwAES
 	links              []edge
 	topologyVersion    string
 	lastLoggedMeshIP   string

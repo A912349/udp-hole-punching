@@ -3,6 +3,7 @@ package protocol
 
 import (
 	"bytes"
+	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/hmac"
@@ -324,6 +325,37 @@ func OpenBytesInto(dst []byte, a cipher.AEAD, sealed, aad []byte) ([]byte, error
 }
 
 func NewAEAD(key []byte) (cipher.AEAD, error) { return chacha20poly1305.New(key) }
+
+// Suite selects the AEAD that seals the data plane for one peer. Both members
+// share a 32-byte key, a 12-byte nonce and a 16-byte tag, so the wire format is
+// byte-for-byte identical and the negotiated suite is the only difference; a
+// receiver opens with whichever suite both endpoints agreed on.
+type Suite int
+
+const (
+	// SuiteChaCha is ChaCha20-Poly1305: the universal fallback for peers
+	// without hardware AES and for older nodes that predate suite negotiation.
+	SuiteChaCha Suite = iota
+	// SuiteAESGCM is AES-256-GCM. Go binds it to the CPU's AES-NI (x86) or
+	// ARMv8 crypto extensions (arm64) when present. A node only selects it when
+	// both endpoints advertise hardware AES, so software AES is never used.
+	SuiteAESGCM
+)
+
+// NewAEADForSuite builds the AEAD for a negotiated suite. key must be 32 bytes
+// for both suites; PeerKeys derives a single key that fits either.
+func NewAEADForSuite(key []byte, suite Suite) (cipher.AEAD, error) {
+	switch suite {
+	case SuiteAESGCM:
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return nil, err
+		}
+		return cipher.NewGCM(block)
+	default:
+		return chacha20poly1305.New(key)
+	}
+}
 
 // Packet is the common control-message representation used by the overlay.
 type Packet struct {

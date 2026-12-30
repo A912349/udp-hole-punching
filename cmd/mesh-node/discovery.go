@@ -68,8 +68,36 @@ func payloadString(packet protocol.Packet, key string) string {
 	value, _ := packet.Payload[key].(string)
 	return value
 }
+
+// payloadBool reads a boolean capability flag (e.g. "aes") from a packet
+// payload. The second result reports whether the key was present as a bool at
+// all. A compact HELLO carries no payload and a peer predating the flag omits
+// it, so a missing key must NOT be read as "aes=false": that would silently
+// downgrade a peer that already negotiated AES-GCM the next time a compact
+// HELLO arrives. Callers only update the cached capability when present.
+func payloadBool(packet protocol.Packet, key string) (value bool, present bool) {
+	value, present = packet.Payload[key].(bool)
+	return value, present
+}
 func (n *node) sendToAddress(packet protocol.Packet, address *net.UDPAddr) {
 	encoded, err := n.encodePacketForPeer(packet)
+	if err != nil {
+		return
+	}
+	conn := n.connForPeer(packet.Destination)
+	if conn == nil {
+		return
+	}
+	_, _ = conn.WriteToUDP(encoded, address)
+}
+
+// sendEnvelopeToAddress sends p as a JSON envelope (never the compact binary
+// format) to address. It mirrors the format of an incoming HELLO: a JSON HELLO
+// is answered with a JSON HELLO_ACK so the "aes" capability reaches a sender
+// that may have restarted and lost its cached capabilities while this node
+// still compact-marks it (the compact body cannot carry the flag).
+func (n *node) sendEnvelopeToAddress(packet protocol.Packet, address *net.UDPAddr) {
+	encoded, err := n.encodeEnvelopeFor(packet.Destination, packet)
 	if err != nil {
 		return
 	}

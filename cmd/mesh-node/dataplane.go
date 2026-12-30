@@ -19,7 +19,7 @@ import (
 )
 
 func (n *node) sendHello(p peer) {
-	packet := protocol.NewPacket("HELLO", n.id.ID, p.ID, map[string]any{"public_key": n.id.Public})
+	packet := protocol.NewPacket("HELLO", n.id.ID, p.ID, map[string]any{"public_key": n.id.Public, "aes": hwAES})
 	if observed, ok := p.last.(*net.UDPAddr); ok {
 		n.sendToAddress(packet, observed)
 	}
@@ -155,7 +155,7 @@ func (n *node) helloAll() {
 	}
 	n.mu.RUnlock()
 	for _, target := range targets {
-		packet := protocol.NewPacket("HELLO", n.id.ID, target.id, map[string]any{"public_key": n.id.Public})
+		packet := protocol.NewPacket("HELLO", n.id.ID, target.id, map[string]any{"public_key": n.id.Public, "aes": hwAES})
 		if target.observed != nil {
 			n.sendToAddress(packet, target.observed)
 		}
@@ -857,8 +857,25 @@ func (n *node) handleDatagram(datagram []byte, address *net.UDPAddr) {
 	switch p.Type {
 	case "HELLO":
 		n.ensureNeighbor(p.Source)
-		n.send(protocol.NewPacket("HELLO_ACK", n.id.ID, p.Source, map[string]any{"session_id": payloadString(p, "session_id")}))
+		if aes, present := payloadBool(p, "aes"); present {
+			n.setPeerAesCapable(p.Source, aes)
+		}
+		ack := protocol.NewPacket("HELLO_ACK", n.id.ID, p.Source, map[string]any{"session_id": payloadString(p, "session_id"), "aes": hwAES})
+		// Mirror the HELLO's wire format. A compact HELLO is answered compact
+		// (the peer just proved compact support). A JSON HELLO is answered JSON
+		// so the "aes" capability reaches a sender that may have restarted and
+		// lost its cached capabilities while this node still compact-marks it --
+		// the compact body cannot carry the flag, and a compact ACK in that case
+		// would leave the two endpoints with asymmetric ciphers (broken data path).
+		if compact {
+			n.send(ack)
+		} else {
+			n.sendEnvelopeToAddress(ack, address)
+		}
 	case "HELLO_ACK":
+		if aes, present := payloadBool(p, "aes"); present {
+			n.setPeerAesCapable(p.Source, aes)
+		}
 		n.debugf("received HELLO_ACK from %s; completing symmetric scan", p.Source[:8])
 		n.completeSymmetricScan(p.Source, payloadString(p, "session_id"))
 	case "PING":
