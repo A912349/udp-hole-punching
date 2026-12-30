@@ -366,8 +366,17 @@ func lanCandidateBlockedIP(ip net.IP, endpoints ...string) bool {
 // 2. source IP is the NAT endpoint published by the source node, or
 //    this node's own NAT endpoint (reply back through its own hole):
 //    internet, even when the address looks private;
-// 3. otherwise fall back to the range heuristic for entries whose
-//    published addresses are not (yet) available.
+// 3. otherwise only machine-local ranges and this node's own directly
+//    connected subnets count as LAN. An address inside one of those subnets
+//    is on-link, which is exactly what classifies a cascaded router's NAT as
+//    LAN: a second router whose WAN port sits in this node's subnet rewrites
+//    the source of traffic arriving from behind it to that WAN address, so
+//    the traffic never left the local tree even though a router NAT touched
+//    it. RFC1918 alone is deliberately NOT proof of LAN -- a private source
+//    that is neither a published LAN address nor inside one of this node's
+//    subnets is a provider hole and is reported as internet. The cost is
+//    conservative: a genuine LAN peer on an unadvertised foreign subnet is
+//    labeled internet until it announces its addresses.
 func (n *node) localSource(id string, ip net.IP) bool {
 	addr, ok := netip.AddrFromSlice(ip)
 	if !ok {
@@ -391,7 +400,8 @@ func (n *node) localSource(id string, ip net.IP) bool {
 	if external || selfHole {
 		return false
 	}
-	if addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLoopback() {
+	// Machine-local ranges are unambiguously local; no provider maps to them.
+	if addr.IsLinkLocalUnicast() || addr.IsLoopback() {
 		return true
 	}
 	for _, subnet := range n.localSubnets() {

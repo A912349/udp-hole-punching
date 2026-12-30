@@ -39,13 +39,20 @@ func TestCurrentLinksReportsTrafficConfirmedLAN(t *testing.T) {
 }
 
 func TestTouchClassifiesByPacketSource(t *testing.T) {
-	n := &node{neighbors: map[string]*peer{
-		"peer": {ID: "peer"},
-	}}
-	// Private source: traffic stayed inside the LAN.
+	// A node directly connected to 192.168.5.0/24. localSubnets() serves the
+	// injected cache while it is fresh, so classification does not depend on
+	// the host's real interfaces.
+	newNode := func() *node {
+		n := &node{neighbors: map[string]*peer{"peer": {ID: "peer"}}}
+		n.subnets = []netip.Prefix{netip.MustParsePrefix("192.168.5.0/24")}
+		n.subnetsAt = time.Now()
+		return n
+	}
+	n := newNode()
+	// Source inside this node's own subnet: on-link, the traffic stayed LAN.
 	n.touch("peer", &net.UDPAddr{IP: net.IPv4(192, 168, 5, 7), Port: 40000})
 	if p := n.neighbors["peer"]; !p.lastPathLAN || p.lastLAN == nil {
-		t.Fatalf("private source must mark the path as LAN: %+v", p)
+		t.Fatalf("own-subnet source must mark the path as LAN: %+v", p)
 	}
 	// Public source: the traffic left the network, label flips immediately.
 	n.touch("peer", &net.UDPAddr{IP: net.IPv4(93, 184, 216, 34), Port: 51000})
@@ -53,17 +60,29 @@ func TestTouchClassifiesByPacketSource(t *testing.T) {
 		t.Fatalf("public source must flip the path to internet: %+v", p)
 	}
 	// CGNAT is the provider network, not the LAN.
-	n2 := &node{neighbors: map[string]*peer{"peer": {ID: "peer"}}}
+	n2 := newNode()
 	n2.touch("peer", &net.UDPAddr{IP: net.IPv4(100, 64, 1, 2), Port: 40000})
 	if p := n2.neighbors["peer"]; p.lastPathLAN {
 		t.Fatal("CGNAT source must be classified as internet")
 	}
-	// Another private subnet of the same physical LAN counts as LAN even
-	// though the interface subnets do not cover it.
-	n3 := &node{neighbors: map[string]*peer{"peer": {ID: "peer"}}}
+	// A private source that is in neither this node's subnet nor a LAN address
+	// the peer published is a provider UDP hole, not LAN: the provider punches
+	// endpoints out of RFC1918 space exactly like public space.
+	n3 := newNode()
 	n3.touch("peer", &net.UDPAddr{IP: net.IPv4(10, 200, 1, 2), Port: 40000})
-	if p := n3.neighbors["peer"]; !p.lastPathLAN {
-		t.Fatal("RFC1918 source from another subnet must be classified as LAN")
+	if p := n3.neighbors["peer"]; p.lastPathLAN {
+		t.Fatal("RFC1918 source outside own subnet must be classified as internet")
+	}
+	// A peer that publishes its LAN address confirms LAN even from a subnet
+	// this node is not directly connected to (cascaded router / advertised LAN).
+	n4 := &node{neighbors: map[string]*peer{"peer": {
+		ID: "peer", LANAddrs: []string{"10.200.1.2:40000"},
+	}}}
+	n4.subnets = []netip.Prefix{netip.MustParsePrefix("192.168.5.0/24")}
+	n4.subnetsAt = time.Now()
+	n4.touch("peer", &net.UDPAddr{IP: net.IPv4(10, 200, 1, 2), Port: 40000})
+	if p := n4.neighbors["peer"]; !p.lastPathLAN {
+		t.Fatalf("a published LAN address must confirm LAN: %+v", p)
 	}
 }
 

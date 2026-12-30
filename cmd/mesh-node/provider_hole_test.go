@@ -2,7 +2,9 @@ package main
 
 import (
 	"net"
+	"net/netip"
 	"testing"
+	"time"
 )
 
 // A provider UDP hole is a NAT punched on the ISP network whose published
@@ -16,7 +18,9 @@ func TestTouchHoleInsidePrivateRangeIsInternet(t *testing.T) {
 	// hole punched at 192.168.1.54, a private address inside the neighbor's
 	// network: indistinguishable from LAN by range alone.
 	n := &node{neighbors: map[string]*peer{
-		"peer": {ID: "peer", Endpoint: "192.168.1.54:41820"},
+		// The peer's real LAN address is 192.168.2.137; its provider hole is
+		// published as the NAT endpoint 192.168.1.54.
+		"peer": {ID: "peer", Endpoint: "192.168.1.54:41820", LANAddrs: []string{"192.168.2.137:41820"}},
 	}}
 	n.touch("peer", &net.UDPAddr{IP: net.IPv4(192, 168, 1, 54), Port: 41820})
 	p := n.neighbors["peer"]
@@ -60,6 +64,34 @@ func TestTouchIdentityNATStaysLAN(t *testing.T) {
 	n.touch("neighbor", &net.UDPAddr{IP: net.IPv4(10, 200, 1, 2), Port: 41820})
 	if p := n.neighbors["neighbor"]; !p.lastPathLAN {
 		t.Fatal("identity-NAT source at its published LAN addr must stay LAN")
+	}
+}
+
+// TestTouchCascadedRouterNATIsLAN covers the tree topology: a second router's
+// WAN port sits in this node's subnet and the peer hides behind that router's
+// LAN. Traffic from the peer is rewritten by the second router to the WAN
+// address, which is inside this node's own subnet, so it is LAN even though a
+// router NAT touched it -- the opposite of a provider hole, which is off-subnet.
+func TestTouchCascadedRouterNATIsLAN(t *testing.T) {
+	// This node lives in 192.168.1.0/24 (the first router's LAN). The second
+	// router's WAN port is 192.168.1.2, also inside this subnet; the peer sits
+	// behind the second router on a nested subnet.
+	n := &node{neighbors: map[string]*peer{
+		"peer": {ID: "peer", Endpoint: "203.0.113.9:41820"},
+	}}
+	n.subnets = []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24")}
+	n.subnetsAt = time.Now()
+	// The peer's traffic arrives NATed to the second router's WAN address
+	// (192.168.1.2), inside this node's subnet: LAN, not internet.
+	n.touch("peer", &net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 40000})
+	if p := n.neighbors["peer"]; !p.lastPathLAN || p.lastLAN == nil {
+		t.Fatalf("cascaded-router NAT inside own subnet must be LAN: %+v", p)
+	}
+	// The same peer answering from its published NAT endpoint (public) is
+	// internet: the traffic left the local tree.
+	n.touch("peer", &net.UDPAddr{IP: net.IPv4(203, 0, 113, 9), Port: 41820})
+	if p := n.neighbors["peer"]; p.lastPathLAN {
+		t.Fatalf("peer NAT endpoint must be internet: %+v", p)
 	}
 }
 
