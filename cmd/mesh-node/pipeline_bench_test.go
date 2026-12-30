@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,11 +17,28 @@ import (
 
 // benchTUN counts delivered packets instead of writing to a kernel device so
 // the benchmark measures the full userspace data plane without kernel TUN I/O.
-type benchTUN struct{ delivered atomic.Int64 }
+type benchTUN struct {
+	delivered atomic.Int64
+	// record turns on order capture for the per-peer ordering regression
+	// test; the benchmark leaves it off so the hot path pays nothing.
+	record  atomic.Bool
+	mu      sync.Mutex
+	ordered [][]byte
+}
 
-func (t *benchTUN) Read([]byte) (int, error)    { return 0, nil }
-func (t *benchTUN) Write(p []byte) (int, error) { t.delivered.Add(1); return len(p), nil }
-func (t *benchTUN) Close() error                { return nil }
+func (t *benchTUN) Read([]byte) (int, error) { return 0, nil }
+func (t *benchTUN) Write(p []byte) (int, error) {
+	t.delivered.Add(1)
+	if t.record.Load() {
+		cp := make([]byte, len(p))
+		copy(cp, p)
+		t.mu.Lock()
+		t.ordered = append(t.ordered, cp)
+		t.mu.Unlock()
+	}
+	return len(p), nil
+}
+func (t *benchTUN) Close() error { return nil }
 
 func benchMeshIP(n *node) netip.Addr {
 	v := n.meshIPv4.Load()

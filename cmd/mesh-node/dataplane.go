@@ -1,11 +1,12 @@
 package main
 
 import (
-	"encoding/json"
-	"io"
 	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net"
 	"runtime"
@@ -16,6 +17,7 @@ import (
 
 	"home-udp-mesh/internal/protocol"
 )
+
 func (n *node) sendHello(p peer) {
 	packet := protocol.NewPacket("HELLO", n.id.ID, p.ID, map[string]any{"public_key": n.id.Public})
 	if observed, ok := p.last.(*net.UDPAddr); ok {
@@ -405,15 +407,22 @@ func (n *node) startFastWorkers(ctx context.Context) {
 		workers = min(workers, 2)
 	}
 	workers = min(workers, 16)
-	n.fastQueue = make(chan fastFrame, fastQueueSize)
 	n.fastPool.New = func() any { return make([]byte, maxFastFrame) }
-	for range workers {
-		go func() {
+	// One queue per worker, selected by source node ID (see fastQueueIndex):
+	// every frame from a peer drains through one worker in arrival order.
+	// A single shared queue let two workers decrypt the same flow at the same
+	// time and hand the deliver stage its packets out of order; TCP read the
+	// reordering as loss and retransmitted even though nothing was dropped.
+	n.fastQueues = make([]chan fastFrame, workers)
+	for i := range n.fastQueues {
+		queue := make(chan fastFrame, fastQueueSize)
+		n.fastQueues[i] = queue
+		go func(queue chan fastFrame) {
 			for {
 				select {
 				case <-ctx.Done():
 					return
-				case frame, ok := <-n.fastQueue:
+				case frame, ok := <-queue:
 					if !ok {
 						return
 					}
@@ -421,7 +430,7 @@ func (n *node) startFastWorkers(ctx context.Context) {
 					n.fastPool.Put(frame.data[:maxFastFrame])
 				}
 			}
-		}()
+		}(queue)
 	}
 }
 func (n *node) startDeliverWorker(ctx context.Context) {
@@ -526,12 +535,17 @@ func (n *node) statsLoop(ctx context.Context, interval time.Duration) {
 			runtime.ReadMemStats(&mem)
 			seconds := interval.Seconds()
 			deliverLength, deliverCapacity := n.deliverQueueUsage()
+			fastLength, fastCapacity := 0, 0
+			for _, q := range n.fastQueues {
+				fastLength += len(q)
+				fastCapacity += cap(q)
+			}
 			n.logf("stats %s: data rx=%.0f pps %.2f Mbps tx=%.0f pps %.2f Mbps control rx=%.0f pps %.2f Mbps tx=%.0f pps %.2f Mbps tun=%.0f pps queues=%d/%d,%d/%d drops=%d/%d udpTxQueue=%d/%d rxDrops=%d txDrops=%d heap=%.1f MiB goroutines=%d",
 				interval, float64(rxPackets)/seconds, float64(rxBytes*8)/seconds/1e6,
 				float64(txPackets)/seconds, float64(txBytes*8)/seconds/1e6,
 				float64(controlRxPackets)/seconds, float64(controlRxBytes*8)/seconds/1e6,
 				float64(controlTxPackets)/seconds, float64(controlTxBytes*8)/seconds/1e6,
-				float64(current.deliveredPackets-previous.deliveredPackets)/seconds, len(n.fastQueue), cap(n.fastQueue), deliverLength, deliverCapacity, drops, tunDrops, len(n.udpSendQueue), cap(n.udpSendQueue), rxDrops, txDrops,
+				float64(current.deliveredPackets-previous.deliveredPackets)/seconds, fastLength, fastCapacity, deliverLength, deliverCapacity, drops, tunDrops, len(n.udpSendQueue), cap(n.udpSendQueue), rxDrops, txDrops,
 				float64(mem.HeapAlloc)/(1024*1024), runtime.NumGoroutine())
 			previous = current
 		}
@@ -556,10 +570,16 @@ func (n *node) enqueueFast(data []byte, addr *net.UDPAddr) {
 	// ReadBatch reuses its buffers after this call. Copy only fast packets into
 	// a bounded pool so workers can decrypt in parallel without retaining the
 	// 60 KiB control-plane receive buffers.
+	queues := n.fastQueues
+	if len(queues) == 0 {
+		n.stats.queueDrops.Add(1)
+		n.stats.rxQueueDrops.Add(1)
+		return
+	}
 	owned := n.fastPool.Get().([]byte)[:len(data)]
 	copy(owned, data)
 	select {
-	case n.fastQueue <- fastFrame{data: owned, addr: addr}:
+	case queues[n.fastQueueIndex(data, addr)] <- fastFrame{data: owned, addr: addr}:
 	default:
 		// UDP has no backpressure. A bounded queue makes overload a visible
 		// packet drop instead of an unbounded allocation or stalled receiver.
@@ -568,6 +588,20 @@ func (n *node) enqueueFast(data []byte, addr *net.UDPAddr) {
 		n.stats.rxQueueDrops.Add(1)
 		n.debugf("drop fast frame from %s: worker queue full", addr)
 	}
+}
+
+// fastQueueIndex maps a frame to a worker queue by the source node ID carried
+// in plaintext in the fast header (data[5:21]), so every frame from one peer
+// is decrypted and delivered in arrival order. Malformed short frames fall
+// back to the source address; fast() drops them anyway.
+func (n *node) fastQueueIndex(data []byte, addr *net.UDPAddr) int {
+	var h uint64
+	if len(data) >= 21 {
+		h = binary.LittleEndian.Uint64(data[5:13]) ^ binary.LittleEndian.Uint64(data[13:21])
+	} else if addr != nil && len(addr.IP) >= net.IPv4len {
+		h = uint64(binary.LittleEndian.Uint32(addr.IP[:4])) ^ uint64(addr.Port)
+	}
+	return int(h % uint64(len(n.fastQueues)))
 }
 func (n *node) receive(ctx context.Context) {
 	n.receiveMu.Lock()
@@ -585,7 +619,9 @@ func (n *node) receive(ctx context.Context) {
 	n.receiveMu.Unlock()
 	<-ctx.Done()
 	n.receiveWG.Wait()
-	close(n.fastQueue)
+	for _, q := range n.fastQueues {
+		close(q)
+	}
 }
 func (n *node) data(p protocol.Packet) {
 	if rawIP, ok := p.Payload["ip"].(map[string]any); ok {
@@ -745,6 +781,7 @@ func (n *node) close() {
 	}
 	n.controlMu.Unlock()
 }
+
 // The envelope/keepalive layer authenticates every frame with the MAC key of
 // the peer it travels to: that key derives from the X25519 identity exchange
 // between the two endpoints, so no network-wide key exists whose leak would

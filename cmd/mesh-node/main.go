@@ -93,24 +93,24 @@ const (
 	// (GC pause, lock holder, scheduler hiccup) backs the per-flow queue up;
 	// a 1024-slot queue overflowed within ~20 ms of a 50k pps burst and dropped
 	// the tail. 4096 slots ride out ~80 ms of net ingress at that rate.
-	fastQueueSize            = 4096
-	deliverQueueSize         = 4096
-	udpSendBatchSize         = 32
-	udpSendQueueSize         = 256
+	fastQueueSize    = 4096
+	deliverQueueSize = 4096
+	udpSendBatchSize = 32
+	udpSendQueueSize = 256
 	// 4 MiB held ~65 ms of a 50k pps fast-frame stream; a receiver that stalls
 	// briefly lost datagrams in the kernel before userspace ever saw them.
-	udpSocketBufferSize      = 16 << 20
-	fastSeenCapacity         = 10000
-	lanDiscoveryPort         = 37777
-	fastSeenShards           = 64
+	udpSocketBufferSize = 16 << 20
+	fastSeenCapacity    = 10000
+	lanDiscoveryPort    = 37777
+	fastSeenShards      = 64
 	// Fast-path anti-replay dedup is sharded by packetID so the fast workers
 	// each lock a different mutex instead of contending on one global lock.
 	// The total tracked window is preserved; each shard holds a slice of it.
 	fastSeenRingCap        = fastSeenCapacity / fastSeenShards
 	lanDiscoveryBurstCount = 5
 	lanHoldTimeout         = 30 * time.Second
-	lanProbeMaxAddrs       = 4                // candidates tried per peer per probe round
-	lanAdvertiseMax        = 8                // LAN addresses reported to the coordinator
+	lanProbeMaxAddrs       = 4 // candidates tried per peer per probe round
+	lanAdvertiseMax        = 8 // LAN addresses reported to the coordinator
 	localSubnetsRefresh    = 30 * time.Second
 	initialTelemetryDelay  = 3 * time.Second
 	aeadTag                = 16
@@ -311,6 +311,7 @@ type cachedKey struct {
 	sealAAD  []byte
 	hexCache hexCache // pre-computed for fast path
 }
+
 // peerSnap caches one peer's open-side cipher for the receive hot path. A
 // burst toward one superpeer carries dozens to hundreds of datagrams that all
 // name the same source, so the snapshot turns the shared-key lookup into work
@@ -455,7 +456,7 @@ type node struct {
 	meshIPv4           atomic.Uint32
 	firewall           atomic.Pointer[fwRules]
 	startedAt          time.Time
-	fastQueue          chan fastFrame
+	fastQueues         []chan fastFrame
 	udpSendQueue       chan outboundDatagram
 	udpSendDone        <-chan struct{}
 	udpSendPool        sync.Pool
