@@ -432,6 +432,15 @@ type fastStats struct {
 	deliveryDrops                    atomic.Uint64
 	controlRxPackets, controlRxBytes atomic.Uint64
 	controlTxPackets, controlTxBytes atomic.Uint64
+	// Overlay ARQ activity. Retransmits and NACKs are the overhead ARQ adds
+	// on lossy links: a high retransmit/NACK rate during a throughput test
+	// means retransmissions are burning airtime (the usual cause of a RX
+	// slowdown on WiFi). Evictions count ring overflows -- frames dropped
+	// without a retransmit chance because the ring was full.
+	arqRetransmits atomic.Uint64
+	arqNacks       atomic.Uint64
+	arqAcks        atomic.Uint64
+	arqEvictions   atomic.Uint64
 }
 type node struct {
 	c                  config
@@ -971,6 +980,10 @@ type fastStatsSnapshot struct {
 	deliveryDrops                    uint64
 	controlRxPackets, controlRxBytes uint64
 	controlTxPackets, controlTxBytes uint64
+	arqRetransmits                   uint64
+	arqNacks                         uint64
+	arqAcks                          uint64
+	arqEvictions                     uint64
 }
 
 // receive starts readers for every active UDP socket.

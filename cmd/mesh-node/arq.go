@@ -164,6 +164,7 @@ func (n *node) arqRegister(dst string, pkt []byte) uint64 {
 		old := &ptx.ring[ptx.head]
 		if old.buf != nil {
 			n.returnFrame(old.buf)
+			n.stats.arqEvictions.Add(1)
 			ptx.bytes -= old.size
 			old.buf = nil
 		}
@@ -257,6 +258,7 @@ func (n *node) arqNack(dst string, seqs []uint64) {
 		buf[4] = protocol.DefaultTTL
 		n.sendFast(dst, buf)
 	}
+	n.stats.arqRetransmits.Add(uint64(len(resend)))
 }
 
 // arqRX feeds one authenticated frame into the receiver's sequence tracking.
@@ -398,6 +400,7 @@ func (st *arqPeerRX) expireGaps(tick uint64) {
 func (n *node) sendARQACK(dst string, through uint64) {
 	p := protocol.NewPacket("ARQ_ACK", n.id.ID, dst, map[string]any{"through": strconv.FormatUint(through, 10)})
 	n.send(p)
+	n.stats.arqAcks.Add(1)
 }
 
 func (n *node) sendARQNACK(dst string, seqs []uint64) {
@@ -407,6 +410,7 @@ func (n *node) sendARQNACK(dst string, seqs []uint64) {
 	}
 	p := protocol.NewPacket("ARQ_NACK", n.id.ID, dst, map[string]any{"seqs": strs})
 	n.send(p)
+	n.stats.arqNacks.Add(1)
 }
 
 // arqLoop is the periodic side of ARQ: re-NACK persistent gaps, expire stale

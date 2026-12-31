@@ -577,6 +577,10 @@ func (n *node) statsLoop(ctx context.Context, interval time.Duration) {
 			controlRxBytes := current.controlRxBytes - previous.controlRxBytes
 			controlTxPackets := current.controlTxPackets - previous.controlTxPackets
 			controlTxBytes := current.controlTxBytes - previous.controlTxBytes
+			arqRetransmits := current.arqRetransmits - previous.arqRetransmits
+			arqNacks := current.arqNacks - previous.arqNacks
+			arqAcks := current.arqAcks - previous.arqAcks
+			arqEvictions := current.arqEvictions - previous.arqEvictions
 			var mem runtime.MemStats
 			runtime.ReadMemStats(&mem)
 			seconds := interval.Seconds()
@@ -586,12 +590,13 @@ func (n *node) statsLoop(ctx context.Context, interval time.Duration) {
 				fastLength += len(q)
 				fastCapacity += cap(q)
 			}
-			n.logf("stats %s: data rx=%.0f pps %.2f Mbps tx=%.0f pps %.2f Mbps control rx=%.0f pps %.2f Mbps tx=%.0f pps %.2f Mbps tun=%.0f pps queues=%d/%d,%d/%d drops=%d/%d udpTxQueue=%d/%d rxDrops=%d txDrops=%d heap=%.1f MiB goroutines=%d",
+			n.logf("stats %s: data rx=%.0f pps %.2f Mbps tx=%.0f pps %.2f Mbps control rx=%.0f pps %.2f Mbps tx=%.0f pps %.2f Mbps tun=%.0f pps queues=%d/%d,%d/%d drops=%d/%d udpTxQueue=%d/%d rxDrops=%d txDrops=%d arq retrans=%d nack=%d ack=%d evict=%d heap=%.1f MiB goroutines=%d",
 				interval, float64(rxPackets)/seconds, float64(rxBytes*8)/seconds/1e6,
 				float64(txPackets)/seconds, float64(txBytes*8)/seconds/1e6,
 				float64(controlRxPackets)/seconds, float64(controlRxBytes*8)/seconds/1e6,
 				float64(controlTxPackets)/seconds, float64(controlTxBytes*8)/seconds/1e6,
 				float64(current.deliveredPackets-previous.deliveredPackets)/seconds, fastLength, fastCapacity, deliverLength, deliverCapacity, drops, tunDrops, len(n.udpSendQueue), cap(n.udpSendQueue), rxDrops, txDrops,
+				arqRetransmits, arqNacks, arqAcks, arqEvictions,
 				float64(mem.HeapAlloc)/(1024*1024), runtime.NumGoroutine())
 			previous = current
 		}
@@ -604,6 +609,7 @@ func (n *node) fastStatsSnapshot() fastStatsSnapshot {
 		rxQueueDrops: n.stats.rxQueueDrops.Load(), txQueueDrops: n.stats.txQueueDrops.Load(),
 		deliveredPackets: n.stats.deliveredPackets.Load(), deliveredBytes: n.stats.deliveredBytes.Load(), deliveryDrops: n.stats.deliveryDrops.Load(),
 		controlRxPackets: n.stats.controlRxPackets.Load(), controlRxBytes: n.stats.controlRxBytes.Load(), controlTxPackets: n.stats.controlTxPackets.Load(), controlTxBytes: n.stats.controlTxBytes.Load(),
+		arqRetransmits: n.stats.arqRetransmits.Load(), arqNacks: n.stats.arqNacks.Load(), arqAcks: n.stats.arqAcks.Load(), arqEvictions: n.stats.arqEvictions.Load(),
 	}
 }
 func (n *node) enqueueFast(data []byte, addr *net.UDPAddr) {
