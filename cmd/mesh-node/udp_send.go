@@ -37,6 +37,11 @@ func writeUDPBatch(writer udpBatchWriter, batch []outboundDatagram) (int, error)
 // failure. Only locally originated traffic waits: blocking a relay worker here
 // would couple receive-side progress to outgoing congestion.
 func (n *node) enqueueUDP(frame outboundDatagram, wait bool) bool {
+	// Demand accounting: bytes the application pushes toward the send queue,
+	// counted whether pacing is active or not and whether the queue accepts
+	// the frame, so the pacing start rate reflects real push demand even when
+	// the queue is saturated. Control packets never come through here.
+	n.paceEnqBytes.Add(uint64(len(frame.data)))
 	if wait {
 		select {
 		case <-n.udpSendDone:
@@ -78,8 +83,7 @@ func (n *node) startUDPSender(ctx context.Context) {
 		grouped := make(map[*net.UDPConn][]outboundDatagram)
 		connOrder := make([]*net.UDPConn, 0, udpSendBatchSize)
 		var bucket paceBucket
-		var demandBytes uint64
-		demandStart := time.Now()
+		var demandStart = time.Now()
 		for {
 			select {
 			case <-ctx.Done():
@@ -131,19 +135,14 @@ func (n *node) startUDPSender(ctx context.Context) {
 				}
 			} else {
 				bucket.engaged = false
-				// Measure the application's push rate during clean periods; it
-				// seeds the rate pacing starts from when congestion engages.
-				demandBytes += uint64(totalBytes)
-				if elapsed := time.Since(demandStart); elapsed >= paceDemandWindow {
-					instant := float64(demandBytes) / elapsed.Seconds()
-					prev := math.Float64frombits(n.paceDemandBits.Load())
-					if prev <= 0 {
-						prev = instant
-					}
-					n.paceDemandBits.Store(math.Float64bits(prev*paceDemandSmooth + instant*(1-paceDemandSmooth)))
-					demandBytes = 0
-					demandStart = time.Now()
-				}
+			}
+			// Demand tracking runs in both states off the enqueue counter: the
+			// application's push rate must stay fresh while pacing is active,
+			// or the next episode starts from a stale rate far below what the
+			// application is actually sending.
+			if elapsed := time.Since(demandStart); elapsed >= paceDemandWindow {
+				n.updatePaceDemand(elapsed)
+				demandStart = time.Now()
 			}
 			connOrder = connOrder[:0]
 			for i := range batch {

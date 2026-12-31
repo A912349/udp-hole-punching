@@ -111,19 +111,22 @@ const (
 	// Send pacing (mobile bufferbloat mitigation). The overlay cannot see the
 	// radio link directly, so PING/PONG RTT is the congestion signal: those
 	// keepalives bypass the send queue, so their RTT measures the real path.
-	// Engagement needs paceEngageTicks consecutive congested linkHealth ticks,
-	// so a single jittery sample on a stable (cable) link can never engage it;
-	// a stable link pays nothing beyond one atomic load per send batch. While
-	// engaged the rate halves each congested tick and grows by
-	// paceIncreaseFactor each clean tick (AIMD), converging on the sustainable
-	// rate instead of dumping a 16 MiB socket-buffer burst into the modem.
-	paceEngageRTTFactor   = 1.5
-	paceEngageRTTOffsetMS = 25.0
+	// Mobile modems inflate RTT under ordinary load (scheduling and buffering),
+	// so engagement waits for a sustained rise well above the idle baseline —
+	// paceEngageTicks consecutive congested linkHealth ticks — and a single
+	// jittery sample on a stable (cable) link can never engage it; a stable
+	// link pays nothing beyond one atomic load per send batch. While engaged
+	// the rate halves each congested tick and grows by paceIncreaseFactor each
+	// clean tick, capped at the application's measured push rate (AIMD),
+	// converging on the sustainable rate instead of dumping a 16 MiB
+	// socket-buffer burst into the modem.
+	paceEngageRTTFactor   = 2.0
+	paceEngageRTTOffsetMS = 50.0
 	paceEngageLossEMA     = 0.30
 	paceEngageTicks       = 2
 	paceDisengageTicks    = 4
 	paceDecreaseFactor    = 0.5
-	paceIncreaseFactor    = 1.25
+	paceIncreaseFactor    = 1.5
 	paceRTTBaseDrift      = 0.02
 	paceBurstMS           = 100 * time.Millisecond
 	paceMinRateBytesPS    = 64 << 10
@@ -538,10 +541,12 @@ type node struct {
 	arqRx      map[string]*arqPeerRX
 	arqRxCache atomic.Pointer[arqRxCache]
 	// Send-pacing state, written by the linkHealth tick and the sender and read
-	// lock-free. paceRateBits/paceDemandBits hold math.Float64bits.
+	// lock-free. paceRateBits/paceDemandBits hold math.Float64bits; paceEnqBytes
+	// counts bytes enqueued toward the send queue since the last demand window.
 	paced            atomic.Bool
 	paceRateBits     atomic.Uint64
 	paceDemandBits   atomic.Uint64
+	paceEnqBytes     atomic.Uint64
 	paceEngageStreak atomic.Int32
 	paceCleanStreak  atomic.Int32
 	stats            fastStats

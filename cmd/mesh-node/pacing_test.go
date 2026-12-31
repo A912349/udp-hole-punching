@@ -19,8 +19,9 @@ func TestPacingCongested(t *testing.T) {
 		want bool
 	}{
 		{"stable cable link", peer{up: true, rttMS: 1, rttBaseMS: 1}, false},
-		{"mild jitter below offset", peer{up: true, rttMS: 20, rttBaseMS: 10}, false}, // 20 < 10*1.5+25
-		{"rtt inflation", peer{up: true, rttMS: 120, rttBaseMS: 50}, true},            // 120 > 50*1.5+25
+		{"mild jitter below offset", peer{up: true, rttMS: 20, rttBaseMS: 10}, false}, // 20 < 10*2.0+50
+		{"normal mobile load RTT", peer{up: true, rttMS: 90, rttBaseMS: 30}, false},   // 90 < 30*2.0+50: scheduling/buffering under load is not congestion
+		{"sustained queue growth", peer{up: true, rttMS: 200, rttBaseMS: 50}, true},   // 200 > 50*2.0+50
 		{"severe loss", peer{up: true, rttMS: 10, rttBaseMS: 10, lossEMA: 0.4}, true},
 		{"link down", peer{up: false, rttMS: 500, rttBaseMS: 10}, false},
 		{"no samples yet", peer{up: true, rttMS: 0, rttBaseMS: 0}, false},
@@ -63,12 +64,19 @@ func TestPacingStateMachine(t *testing.T) {
 	if rate := math.Float64frombits(n.paceRateBits.Load()); rate != 200000 {
 		t.Fatalf("rate after decrease = %v, want 200000", rate)
 	}
-	// Clean ticks while engaged probe upward...
+	// Clean ticks while engaged probe upward toward demand...
 	n.updatePaceState(false)
 	if rate := math.Float64frombits(n.paceRateBits.Load()); rate != 200000*paceIncreaseFactor {
 		t.Fatalf("rate after increase = %v", rate)
 	}
-	for i := 0; i < paceDisengageTicks-2; i++ {
+	// ...but never above the rate the application is actually pushing.
+	n.paceDemandBits.Store(math.Float64bits(250000))
+	n.updatePaceState(false)
+	if rate := math.Float64frombits(n.paceRateBits.Load()); rate != 250000 {
+		t.Fatalf("rate above demand = %v, want cap 250000", rate)
+	}
+	n.paceDemandBits.Store(math.Float64bits(400000))
+	for i := 0; i < paceDisengageTicks-3; i++ {
 		n.updatePaceState(false)
 	}
 	if !n.paced.Load() {
@@ -98,6 +106,34 @@ func TestPacingStateMachine(t *testing.T) {
 	}
 	if rate := math.Float64frombits(n2.paceRateBits.Load()); rate != paceMinRateBytesPS {
 		t.Fatalf("rate fell below the floor: %v", rate)
+	}
+}
+
+func TestPaceDemand(t *testing.T) {
+	id, err := protocol.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := &node{id: id}
+	// The first active window seeds the EWMA with the instantaneous rate.
+	n.paceEnqBytes.Add(500000)
+	n.updatePaceDemand(time.Second)
+	if got := math.Float64frombits(n.paceDemandBits.Load()); got != 500000 {
+		t.Fatalf("first window demand = %v, want 500000", got)
+	}
+	// Later windows fold in with the configured smoothing.
+	n.paceEnqBytes.Add(100000)
+	n.updatePaceDemand(time.Second)
+	want := 500000*paceDemandSmooth + 100000*(1-paceDemandSmooth)
+	if got := math.Float64frombits(n.paceDemandBits.Load()); got != want {
+		t.Fatalf("demand after second window = %v, want %v", got, want)
+	}
+	// An idle window (nothing enqueued) must not decay the estimate toward
+	// zero: the next pacing episode would start far below real demand.
+	before := math.Float64frombits(n.paceDemandBits.Load())
+	n.updatePaceDemand(time.Second)
+	if got := math.Float64frombits(n.paceDemandBits.Load()); got != before {
+		t.Fatalf("idle window changed demand from %v to %v", before, got)
 	}
 }
 

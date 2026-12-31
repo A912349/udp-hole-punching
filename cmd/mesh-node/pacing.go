@@ -13,10 +13,11 @@ package main
 //   - Pacing engages only after paceEngageTicks consecutive congested ticks,
 //     so a single jittery sample on a stable link (cable) can never engage
 //     it. A stable link pays nothing beyond one atomic load per send batch.
-//   - While engaged the rate follows AIMD: halve on a congested tick, grow
-//     by paceIncreaseFactor on a clean tick, converging on the sustainable
-//     rate. The initial rate is the EWMA of the application's push rate
-//     measured during clean periods, floored at paceMinRateBytesPS.
+//   - While engaged the rate follows AIMD: halve on a congested tick, grow by
+//     paceIncreaseFactor on a clean tick but never above the application's
+//     push rate, converging on the sustainable rate. The initial rate is the
+//     EWMA of that push rate, measured continuously at enqueue time so it is
+//     fresh even right after a pacing episode, floored at paceMinRateBytesPS.
 //   - The sender enforces the rate with a token bucket; the 16 MiB socket
 //     buffer stays untouched, so bursts that fit the bucket pass instantly.
 //
@@ -72,8 +73,13 @@ func (n *node) updatePaceState(congested bool) {
 		return
 	}
 	if clean < paceDisengageTicks {
-		// Engaged and clean: probe upward toward the sustainable rate.
+		// Engaged and clean: probe upward toward the sustainable rate, but
+		// never above the rate the application is actually pushing — pacing
+		// above demand throttles nothing and only prolongs the episode.
 		rate := math.Float64frombits(n.paceRateBits.Load()) * paceIncreaseFactor
+		if demand := math.Float64frombits(n.paceDemandBits.Load()); demand > 0 && rate > demand {
+			rate = demand
+		}
 		n.paceRateBits.Store(math.Float64bits(rate))
 		return
 	}
@@ -81,6 +87,23 @@ func (n *node) updatePaceState(congested bool) {
 	n.paced.Store(false)
 	n.paceCleanStreak.Store(0)
 	n.logf("send pacing released")
+}
+
+// updatePaceDemand folds the bytes enqueued since the last window into the
+// demand EWMA that seeds the pacing rate and caps its recovery. Windows with
+// no enqueued traffic leave the EWMA untouched: idleness carries no capacity
+// information, and decaying demand toward zero would make the next episode
+// start far below the application's actual push rate.
+func (n *node) updatePaceDemand(window time.Duration) {
+	instant := float64(n.paceEnqBytes.Swap(0)) / window.Seconds()
+	if instant <= 0 {
+		return
+	}
+	prev := math.Float64frombits(n.paceDemandBits.Load())
+	if prev <= 0 {
+		prev = instant
+	}
+	n.paceDemandBits.Store(math.Float64bits(prev*paceDemandSmooth + instant*(1-paceDemandSmooth)))
 }
 
 // paceBucket is the sender-side token bucket. Tokens accrue at the current
