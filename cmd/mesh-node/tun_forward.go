@@ -56,7 +56,7 @@ func confirmsDirectPath(packetType string, ttl int) bool {
 		return false
 	}
 	switch packetType {
-	case "HELLO", "HELLO_ACK", "PING", "PONG":
+	case "HELLO", "HELLO_ACK", "PING", "PONG", "ARQ_NACK", "ARQ_ACK":
 		return true
 	default:
 		return false
@@ -295,6 +295,7 @@ func (n *node) advertisedLanAddrs() []string {
 	}
 	return out
 }
+
 // lanAddrListMatchesIP reports whether an address equals the IP part of
 // one of a node's published LAN addresses ("ip:port" entries from
 // advertisedLanAddrs). A source arriving from one of these really came
@@ -315,6 +316,7 @@ func lanAddrListMatchesIP(lans []string, other netip.Addr) bool {
 	}
 	return false
 }
+
 // endpointIPMatches reports whether a published NAT endpoint ("ip:port"
 // or host:port as returned by STUN) resolves to addr. A NAT endpoint is
 // external by definition, so a datagram received from that IP crossed the
@@ -334,6 +336,7 @@ func endpointIPMatches(endpoint string, other netip.Addr) bool {
 	}
 	return resolved.Unmap() == other.Unmap()
 }
+
 // lanCandidateBlockedIP reports whether a LAN candidate address is in
 // fact a published NAT endpoint of this node (a probe would round-trip
 // through its own hole) or of the candidate peer (the send walks a hole
@@ -353,6 +356,7 @@ func lanCandidateBlockedIP(ip net.IP, endpoints ...string) bool {
 	}
 	return false
 }
+
 // localSource classifies the source of a received datagram: did the
 // traffic stay local or cross a NAT. NAT rewrites the source of received
 // packets to the endpoint published for the mapping used, so the source
@@ -362,21 +366,21 @@ func lanCandidateBlockedIP(ip net.IP, endpoints ...string) bool {
 // alone mislabels hole traffic as LAN: the admin UI shows the link as
 // LAN while every datagram actually walks the provider mapping (ping and
 // bandwidth symptoms). Identity evidence settles it:
-// 1. source IP is a LAN address published by the source node: LAN;
-// 2. source IP is the NAT endpoint published by the source node, or
-//    this node's own NAT endpoint (reply back through its own hole):
-//    internet, even when the address looks private;
-// 3. otherwise only machine-local ranges and this node's own directly
-//    connected subnets count as LAN. An address inside one of those subnets
-//    is on-link, which is exactly what classifies a cascaded router's NAT as
-//    LAN: a second router whose WAN port sits in this node's subnet rewrites
-//    the source of traffic arriving from behind it to that WAN address, so
-//    the traffic never left the local tree even though a router NAT touched
-//    it. RFC1918 alone is deliberately NOT proof of LAN -- a private source
-//    that is neither a published LAN address nor inside one of this node's
-//    subnets is a provider hole and is reported as internet. The cost is
-//    conservative: a genuine LAN peer on an unadvertised foreign subnet is
-//    labeled internet until it announces its addresses.
+//  1. source IP is a LAN address published by the source node: LAN;
+//  2. source IP is the NAT endpoint published by the source node, or
+//     this node's own NAT endpoint (reply back through its own hole):
+//     internet, even when the address looks private;
+//  3. otherwise only machine-local ranges and this node's own directly
+//     connected subnets count as LAN. An address inside one of those subnets
+//     is on-link, which is exactly what classifies a cascaded router's NAT as
+//     LAN: a second router whose WAN port sits in this node's subnet rewrites
+//     the source of traffic arriving from behind it to that WAN address, so
+//     the traffic never left the local tree even though a router NAT touched
+//     it. RFC1918 alone is deliberately NOT proof of LAN -- a private source
+//     that is neither a published LAN address nor inside one of this node's
+//     subnets is a provider hole and is reported as internet. The cost is
+//     conservative: a genuine LAN peer on an unadvertised foreign subnet is
+//     labeled internet until it announces its addresses.
 func (n *node) localSource(id string, ip net.IP) bool {
 	addr, ok := netip.AddrFromSlice(ip)
 	if !ok {
@@ -703,6 +707,18 @@ func (n *node) sendIP(dst string, p []byte) bool {
 	// Relay traffic still uses the nonblocking sendFast path. The owned frame
 	// skips the send queue's copy: on success the queued sender returns the
 	// buffer to the pool, on any failure sendFastOwned does.
+	//
+	// With ARQ active the frame is first retained in the peer's TX ring: the
+	// ring owns it from here on, the sender leaves it alone, and a send failure
+	// drops it from the ring (returned exactly once by arqDrop).
+	if arqEnabled {
+		seq := n.arqRegister(dst, pkt)
+		if n.sendFrameEx(dst, pkt, true, true, true) {
+			return true
+		}
+		n.arqDrop(dst, seq)
+		return false
+	}
 	return n.sendFastOwned(dst, pkt, true)
 }
 func (n *node) deliver(src string, p []byte) {

@@ -40,7 +40,9 @@ func (n *node) enqueueUDP(frame outboundDatagram, wait bool) bool {
 	if wait {
 		select {
 		case <-n.udpSendDone:
-			n.returnFrame(frame.data)
+			if !frame.retained {
+				n.returnFrame(frame.data)
+			}
 			return false
 		default:
 		}
@@ -48,7 +50,9 @@ func (n *node) enqueueUDP(frame outboundDatagram, wait bool) bool {
 		case n.udpSendQueue <- frame:
 			return true
 		case <-n.udpSendDone:
-			n.returnFrame(frame.data)
+			if !frame.retained {
+				n.returnFrame(frame.data)
+			}
 			return false
 		}
 	}
@@ -56,7 +60,9 @@ func (n *node) enqueueUDP(frame outboundDatagram, wait bool) bool {
 	case n.udpSendQueue <- frame:
 		return true
 	default:
-		n.returnFrame(frame.data)
+		if !frame.retained {
+			n.returnFrame(frame.data)
+		}
 		n.stats.queueDrops.Add(1)
 		n.stats.txQueueDrops.Add(1)
 		return false
@@ -117,7 +123,9 @@ func (n *node) startUDPSender(ctx context.Context) {
 				bucket.rate = rate
 				if !bucket.wait(ctx, totalBytes) {
 					for i := range batch {
-						n.returnFrame(batch[i].data)
+						if !batch[i].retained {
+							n.returnFrame(batch[i].data)
+						}
 					}
 					return
 				}
@@ -163,7 +171,9 @@ func (n *node) startUDPSender(ctx context.Context) {
 				delete(grouped, conn)
 			}
 			for i := range batch {
-				n.returnFrame(batch[i].data)
+				if !batch[i].retained {
+					n.returnFrame(batch[i].data)
+				}
 			}
 		}
 	}()

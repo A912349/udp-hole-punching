@@ -719,6 +719,10 @@ func (n *node) fast(data []byte, a *net.UDPAddr) bool {
 	if ttl == protocol.DefaultTTL {
 		n.learnSourceAddr(srcHex[:], *(*[16]byte)(data[5:21]), a)
 	}
+	// Overlay ARQ: track this authenticated frame's receive sequence so gaps
+	// trigger delayed NACKs and contiguous runs trigger cumulative ACKs. Runs
+	// for relayed frames too — recovery is end-to-end, back to the sender.
+	n.arqRX(srcHex[:], data)
 	// The single-fragment case hands the worker's own frame buffer to the
 	// delivery queue instead of copying it; the worker then leaves the buffer
 	// alone and the delivery worker returns it to the pool after writing TUN.
@@ -795,6 +799,14 @@ func (n *node) sendFastOwned(dst string, data []byte, wait bool) bool {
 }
 
 func (n *node) sendFrame(dst string, data []byte, wait, owned bool) bool {
+	return n.sendFrameEx(dst, data, wait, owned, false)
+}
+
+// sendFrameEx sends data toward dst. owned marks a pooled buffer whose
+// ownership moves with the datagram; retained marks an owned buffer that the
+// ARQ ring keeps: the sender must not return it, and every failure path here
+// leaves it alone so the caller (arqDrop) can return it exactly once.
+func (n *node) sendFrameEx(dst string, data []byte, wait, owned, retained bool) bool {
 	_, p := n.nextHop(dst)
 	// nextHop already guarantees a usable peer or nil; only a fallback hop
 	// needs its own usability check, so the common path saves a clock read.
@@ -805,7 +817,7 @@ func (n *node) sendFrame(dst string, data []byte, wait, owned bool) bool {
 		}
 	}
 	if p == nil {
-		if owned {
+		if owned && !retained {
 			n.returnFrame(data)
 		}
 		n.debugf("fast send to %s: no usable route", dst[:8])
@@ -816,7 +828,7 @@ func (n *node) sendFrame(dst string, data []byte, wait, owned bool) bool {
 		var e error
 		a, e = net.ResolveUDPAddr("udp", p.Endpoint)
 		if e != nil {
-			if owned {
+			if owned && !retained {
 				n.returnFrame(data)
 			}
 			n.debugf("fast send to %s: invalid endpoint %q: %v", dst[:8], p.Endpoint, e)
@@ -826,14 +838,14 @@ func (n *node) sendFrame(dst string, data []byte, wait, owned bool) bool {
 	conn := n.connForPeer(p.ID)
 	address, ok := a.(*net.UDPAddr)
 	if !ok || conn == nil {
-		if owned {
+		if owned && !retained {
 			n.returnFrame(data)
 		}
 		return false
 	}
 	if n.udpSendQueue == nil {
 		_, e := conn.WriteToUDP(data, address)
-		if owned {
+		if owned && !retained {
 			n.returnFrame(data)
 		}
 		return e == nil
@@ -843,7 +855,7 @@ func (n *node) sendFrame(dst string, data []byte, wait, owned bool) bool {
 		copy(copied, data)
 		data = copied
 	}
-	return n.enqueueUDP(outboundDatagram{conn: conn, data: data, address: address}, wait)
+	return n.enqueueUDP(outboundDatagram{conn: conn, data: data, address: address, retained: retained}, wait)
 }
 func (n *node) isTUNBroadcast(addr netip.Addr) bool {
 	if addr == ipv4LimitedBroadcast {

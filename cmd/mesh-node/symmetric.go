@@ -228,6 +228,7 @@ func (n *node) start() error {
 		}
 	})
 	go n.linkHealth(ctx)
+	go n.arqLoop(ctx)
 	if err := n.startLANDiscovery(ctx); err != nil {
 		n.logf("LAN discovery unavailable: %v", err)
 	}

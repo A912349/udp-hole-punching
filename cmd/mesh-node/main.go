@@ -415,6 +415,9 @@ type outboundDatagram struct {
 	conn    *net.UDPConn
 	data    []byte
 	address *net.UDPAddr
+	// retained marks a buffer owned by the ARQ ring: the sender must not
+	// return it to the pool (the ring does, on ACK/expiry/eviction/drop).
+	retained bool
 }
 type fastStats struct {
 	receivedPackets, receivedBytes   atomic.Uint64
@@ -521,6 +524,19 @@ type node struct {
 	// source address from its first authenticated frame after a handover,
 	// without waiting for the next keepalive. Lock-free reads on the hot path.
 	fastAddrCache [fastAddrShards]atomic.Pointer[srcAddrEntry]
+	// arqTick is ARQ's coarse monotonic clock (arqSweepInterval granularity),
+	// advanced by arqLoop. The per-packet ARQ paths never read the real clock:
+	// time.Now costs 70+ ns on VMs and TSC-less routers, and ARQ timing only
+	// ever needs a few hundred milliseconds of resolution.
+	arqTick atomic.Uint64
+	// Overlay ARQ state: per-peer retained-frame rings (TX) and receive-sequence
+	// trackers (RX). Maps are guarded by arqMu; each peer's state has its own
+	// lock so one peer's traffic never blocks another's. arqRxCache keeps the
+	// hot receive path at one atomic load plus a 32-byte compare.
+	arqMu      sync.RWMutex
+	arqTx      map[string]*arqPeerTX
+	arqRx      map[string]*arqPeerRX
+	arqRxCache atomic.Pointer[arqRxCache]
 	// Send-pacing state, written by the linkHealth tick and the sender and read
 	// lock-free. paceRateBits/paceDemandBits hold math.Float64bits.
 	paced            atomic.Bool

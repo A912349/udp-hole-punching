@@ -921,6 +921,10 @@ func (n *node) handleDatagram(datagram []byte, address *net.UDPAddr) {
 		}
 	case "PONG":
 		n.handlePong(p)
+	case "ARQ_NACK":
+		n.arqHandleNACK(p)
+	case "ARQ_ACK":
+		n.arqHandleACK(p)
 	case "SYMMETRIC_BURST":
 		n.ensureNeighbor(p.Source)
 		n.handleSymmetricBurst(p, address)
