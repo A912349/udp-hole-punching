@@ -41,7 +41,9 @@ func (n *node) enqueueUDP(frame outboundDatagram, wait bool) bool {
 	// counted whether pacing is active or not and whether the queue accepts
 	// the frame, so the pacing start rate reflects real push demand even when
 	// the queue is saturated. Control packets never come through here.
-	n.paceEnqBytes.Add(uint64(len(frame.data)))
+	if pacingEnabled {
+		n.paceEnqBytes.Add(uint64(len(frame.data)))
+	}
 	if wait {
 		select {
 		case <-n.udpSendDone:
@@ -141,7 +143,12 @@ func (n *node) startUDPSender(ctx context.Context) {
 			// or the next episode starts from a stale rate far below what the
 			// application is actually sending.
 			if elapsed := time.Since(demandStart); elapsed >= paceDemandWindow {
-				n.updatePaceDemand(elapsed)
+				// A window spanning a long idle gap would divide bytes by idle
+				// time and crash the EWMA toward zero; discard it and start a
+				// fresh window instead.
+				if elapsed <= 3*paceDemandWindow {
+					n.updatePaceDemand(elapsed)
+				}
 				demandStart = time.Now()
 			}
 			connOrder = connOrder[:0]

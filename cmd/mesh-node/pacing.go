@@ -30,6 +30,15 @@ import (
 	"time"
 )
 
+// pacingEnabled gates the whole send-pacing feature. It ships off: field
+// runs showed the RTT-based engagement throttling healthy WiFi links, where
+// RTT inflation under ordinary load is normal buffering/scheduling rather
+// than congestion, and an overlay rate limit then fights the inner TCP/QUIC
+// congestion control instead of helping it. The mechanism (demand tracking,
+// token bucket, AIMD) stays behind the switch for future retuning on links
+// where bufferbloat is proven to hurt.
+var pacingEnabled = false
+
 // pacingCongested reports whether one peer's link-quality samples show a
 // queue building up. rttMS is the EWMA-smoothed probe RTT, rttBaseMS the
 // min-filter baseline of clean-path RTT; the offset keeps sub-25 ms jitter on
@@ -47,6 +56,9 @@ func pacingCongested(p *peer) bool {
 // updatePaceState folds one linkHealth tick's congestion verdict into the
 // global pacing state. congested is the OR over all live peers.
 func (n *node) updatePaceState(congested bool) {
+	if !pacingEnabled {
+		return
+	}
 	if congested {
 		n.paceCleanStreak.Store(0)
 		if n.paced.Load() {
@@ -95,6 +107,9 @@ func (n *node) updatePaceState(congested bool) {
 // information, and decaying demand toward zero would make the next episode
 // start far below the application's actual push rate.
 func (n *node) updatePaceDemand(window time.Duration) {
+	if !pacingEnabled {
+		return
+	}
 	instant := float64(n.paceEnqBytes.Swap(0)) / window.Seconds()
 	if instant <= 0 {
 		return

@@ -36,6 +36,9 @@ func TestPacingCongested(t *testing.T) {
 }
 
 func TestPacingStateMachine(t *testing.T) {
+	old := pacingEnabled
+	pacingEnabled = true
+	defer func() { pacingEnabled = old }()
 	// logf reads n.id.ID, so the bare node needs an identity.
 	id, err := protocol.NewIdentity()
 	if err != nil {
@@ -110,6 +113,9 @@ func TestPacingStateMachine(t *testing.T) {
 }
 
 func TestPaceDemand(t *testing.T) {
+	old := pacingEnabled
+	pacingEnabled = true
+	defer func() { pacingEnabled = old }()
 	id, err := protocol.NewIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -134,6 +140,28 @@ func TestPaceDemand(t *testing.T) {
 	n.updatePaceDemand(time.Second)
 	if got := math.Float64frombits(n.paceDemandBits.Load()); got != before {
 		t.Fatalf("idle window changed demand from %v to %v", before, got)
+	}
+}
+
+// TestPacingDisabledByDefault verifies the shipped state: pacing off means
+// congested ticks never engage it and no rate is ever stored.
+func TestPacingDisabledByDefault(t *testing.T) {
+	if pacingEnabled {
+		t.Fatal("pacing should ship disabled")
+	}
+	id, err := protocol.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := &node{id: id}
+	for i := 0; i < 10; i++ {
+		n.updatePaceState(true)
+	}
+	if n.paced.Load() {
+		t.Fatal("pacing engaged while disabled")
+	}
+	if bits := n.paceRateBits.Load(); bits != 0 {
+		t.Fatalf("rate stored while disabled: %v", math.Float64frombits(bits))
 	}
 }
 
