@@ -120,11 +120,13 @@ func (n *node) applyTopology(t topology) {
 			p.lastRX = q.lastRX
 			p.up = q.up
 			p.discovered = q.discovered
+			p.lastRXAddr = q.lastRXAddr
 			p.lastLAN = q.lastLAN
 			p.lastLANRX = q.lastLANRX
 			p.lastPathLAN = q.lastPathLAN
 			p.lastLANProbe = q.lastLANProbe
 			p.rttMS = q.rttMS
+			p.rttBaseMS = q.rttBaseMS
 			p.lossEMA = q.lossEMA
 		}
 		// Coordinator-assisted LAN discovery: broadcasts cannot cross a

@@ -461,6 +461,10 @@ func (n *node) touch(id string, a net.Addr) {
 	n.mu.Lock()
 	if p := n.neighbors[id]; p != nil {
 		if isUDP {
+			// Raw observation first: the data path compares incoming source
+			// addresses against this to detect a peer roaming onto a new
+			// mapping, independent of the LAN/WAN policy below.
+			p.lastRXAddr = a
 			if lanSource {
 				// A LAN address always wins for sending: same-segment traffic
 				// does not traverse the NAT device at all.
@@ -523,6 +527,7 @@ func (n *node) linkHealth(ctx context.Context) {
 		case <-ticker.C:
 			deadEdges := make([]peer, 0)
 			stateChanged := false
+			congested := false
 			n.mu.Lock()
 			for id, peer := range n.neighbors {
 				live := n.usable(peer)
@@ -537,9 +542,25 @@ func (n *node) linkHealth(ctx context.Context) {
 				}
 				if !live {
 					deadEdges = append(deadEdges, *peer)
+					continue
+				}
+				// Send-pacing signal: track a min-filter RTT baseline per peer
+				// and flag congestion when the probe RTT rises well above it.
+				// Keepalives bypass the send queue, so these samples measure the
+				// real path, not our own pacing.
+				if peer.rttMS > 0 {
+					if peer.rttBaseMS == 0 || peer.rttMS < peer.rttBaseMS {
+						peer.rttBaseMS = peer.rttMS
+					} else {
+						peer.rttBaseMS += (peer.rttMS - peer.rttBaseMS) * paceRTTBaseDrift
+					}
+					if pacingCongested(peer) {
+						congested = true
+					}
 				}
 			}
 			n.mu.Unlock()
+			n.updatePaceState(congested)
 			if stateChanged {
 				routes, fallbacks := n.computeRoutes()
 				n.mu.Lock()

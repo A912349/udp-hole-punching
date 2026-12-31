@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"io"
+	"math"
 	"net"
+	"time"
 )
 
 type udpBatchWriter interface {
@@ -69,6 +71,9 @@ func (n *node) startUDPSender(ctx context.Context) {
 		batch := make([]outboundDatagram, 0, udpSendBatchSize)
 		grouped := make(map[*net.UDPConn][]outboundDatagram)
 		connOrder := make([]*net.UDPConn, 0, udpSendBatchSize)
+		var bucket paceBucket
+		var demandBytes uint64
+		demandStart := time.Now()
 		for {
 			select {
 			case <-ctx.Done():
@@ -91,6 +96,47 @@ func (n *node) startUDPSender(ctx context.Context) {
 				}
 			}
 		send:
+			// Send pacing (mobile bufferbloat mitigation). Engaged only on a
+			// confirmed congestion signal; a stable link takes one atomic load
+			// per batch here and nothing else. Control keepalives bypass this
+			// queue entirely, so pacing never distorts RTT measurement.
+			totalBytes := 0
+			for i := range batch {
+				totalBytes += len(batch[i].data)
+			}
+			if n.paced.Load() {
+				rate := math.Float64frombits(n.paceRateBits.Load())
+				if rate <= 0 {
+					rate = paceMinRateBytesPS
+				}
+				if !bucket.engaged {
+					bucket.engaged = true
+					bucket.tokens = rate * paceBurstMS.Seconds()
+					bucket.last = time.Now()
+				}
+				bucket.rate = rate
+				if !bucket.wait(ctx, totalBytes) {
+					for i := range batch {
+						n.returnFrame(batch[i].data)
+					}
+					return
+				}
+			} else {
+				bucket.engaged = false
+				// Measure the application's push rate during clean periods; it
+				// seeds the rate pacing starts from when congestion engages.
+				demandBytes += uint64(totalBytes)
+				if elapsed := time.Since(demandStart); elapsed >= paceDemandWindow {
+					instant := float64(demandBytes) / elapsed.Seconds()
+					prev := math.Float64frombits(n.paceDemandBits.Load())
+					if prev <= 0 {
+						prev = instant
+					}
+					n.paceDemandBits.Store(math.Float64bits(prev*paceDemandSmooth + instant*(1-paceDemandSmooth)))
+					demandBytes = 0
+					demandStart = time.Now()
+				}
+			}
 			connOrder = connOrder[:0]
 			for i := range batch {
 				conn := batch[i].conn

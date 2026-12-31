@@ -711,10 +711,73 @@ func (n *node) fast(data []byte, a *net.UDPAddr) bool {
 		return false
 	}
 	n.debugf("fast frame from %s received (%d bytes encrypted)", srcHex[:8], len(data))
+	// Mobile recovery: a data frame is AEAD-authenticated, so its real source
+	// address is trustworthy. When a peer roams onto a new NAT mapping, the
+	// send target would otherwise stay stale until the next keepalive round;
+	// re-route on the very first frame from the new address. Direct frames
+	// only: a relayed frame arrives from the superpeer, not the sender.
+	if ttl == protocol.DefaultTTL {
+		n.learnSourceAddr(srcHex[:], *(*[16]byte)(data[5:21]), a)
+	}
 	// The single-fragment case hands the worker's own frame buffer to the
 	// delivery queue instead of copying it; the worker then leaves the buffer
 	// alone and the delivery worker returns it to the pool after writing TUN.
 	return n.acceptIPFragment(srcID, plain, data)
+}
+
+// mixPeerID spreads peer IDs across the source-address cache shards. A poor
+// spread would not break correctness (collisions fall back to a locked
+// re-check) but would put more peers on the locked path than necessary.
+func mixPeerID(id [16]byte) uint64 {
+	lo := binary.LittleEndian.Uint64(id[0:8])
+	hi := binary.LittleEndian.Uint64(id[8:16])
+	h := lo*0x9E3779B97F4A7C15 ^ hi*0xC2B2AE3D27D4EB4F
+	h ^= h >> 32
+	return h
+}
+
+// learnSourceAddr records the source address a peer's authenticated data frame
+// arrived from and re-routes the peer when that address is new. The common
+// case (address unchanged) is a lock-free compare; only a genuine change or a
+// cache miss touches n.mu, so a stable link pays nothing per packet.
+func (n *node) learnSourceAddr(srcHex []byte, srcID [16]byte, a *net.UDPAddr) {
+	if a == nil || len(a.IP) == 0 {
+		return
+	}
+	shard := int(mixPeerID(srcID) & (fastAddrShards - 1))
+	if e := n.fastAddrCache[shard].Load(); e != nil && bytes.Equal(e.idBin[:], srcID[:]) {
+		if e.addr.IP.Equal(a.IP) && e.addr.Port == a.Port {
+			return // unchanged: the hot path, no locks
+		}
+		// Same peer, new address: record the observation, then let touch()
+		// apply the LAN/WAN send-target policy.
+		n.storeSourceAddr(shard, srcID, a)
+		n.touch(string(srcHex), a)
+		return
+	}
+	// Empty shard or collision with another peer: consult the locked view
+	// before re-routing, so a collision never re-routes on every frame.
+	idHex := string(srcHex)
+	n.mu.RLock()
+	p := n.neighbors[idHex]
+	var known *net.UDPAddr
+	if p != nil {
+		known, _ = p.lastRXAddr.(*net.UDPAddr)
+	}
+	n.mu.RUnlock()
+	n.storeSourceAddr(shard, srcID, a)
+	if known != nil && known.IP.Equal(a.IP) && known.Port == a.Port {
+		return // already known via the control path; cache filled, no re-route
+	}
+	n.touch(idHex, a)
+}
+
+// storeSourceAddr copies the address into the shard cache; the copy keeps the
+// cache from aliasing a receive buffer the next datagram reuses.
+func (n *node) storeSourceAddr(shard int, srcID [16]byte, a *net.UDPAddr) {
+	ip := make([]byte, len(a.IP))
+	copy(ip, a.IP)
+	n.fastAddrCache[shard].Store(&srcAddrEntry{idBin: srcID, addr: &net.UDPAddr{IP: ip, Port: a.Port}})
 }
 func (n *node) sendFast(dst string, data []byte) bool {
 	return n.sendFrame(dst, data, false, false)

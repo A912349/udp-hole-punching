@@ -263,6 +263,7 @@ func (n *node) resetTransportState() {
 	for _, peer := range n.neighbors {
 		peer.last = nil
 		peer.lastRX = time.Time{}
+		peer.lastRXAddr = nil
 		peer.lastLAN = nil
 		peer.lastLANRX = time.Time{}
 		peer.lastPathLAN = false

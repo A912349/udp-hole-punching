@@ -103,6 +103,32 @@ const (
 	fastSeenCapacity    = 10000
 	lanDiscoveryPort    = 37777
 	fastSeenShards      = 64
+	// fastAddrShards is the direct-mapped cache of per-peer source addresses
+	// observed on the data path (see learnSourceAddr). Sharded so the common
+	// "address unchanged" check stays lock-free; a collision between two busy
+	// peers only costs a locked re-check, never correctness.
+	fastAddrShards = 64
+	// Send pacing (mobile bufferbloat mitigation). The overlay cannot see the
+	// radio link directly, so PING/PONG RTT is the congestion signal: those
+	// keepalives bypass the send queue, so their RTT measures the real path.
+	// Engagement needs paceEngageTicks consecutive congested linkHealth ticks,
+	// so a single jittery sample on a stable (cable) link can never engage it;
+	// a stable link pays nothing beyond one atomic load per send batch. While
+	// engaged the rate halves each congested tick and grows by
+	// paceIncreaseFactor each clean tick (AIMD), converging on the sustainable
+	// rate instead of dumping a 16 MiB socket-buffer burst into the modem.
+	paceEngageRTTFactor   = 1.5
+	paceEngageRTTOffsetMS = 25.0
+	paceEngageLossEMA     = 0.30
+	paceEngageTicks       = 2
+	paceDisengageTicks    = 4
+	paceDecreaseFactor    = 0.5
+	paceIncreaseFactor    = 1.25
+	paceRTTBaseDrift      = 0.02
+	paceBurstMS           = 100 * time.Millisecond
+	paceMinRateBytesPS    = 64 << 10
+	paceDemandSmooth      = 0.7
+	paceDemandWindow      = time.Second
 	// Fast-path anti-replay dedup is sharded by packetID so the fast workers
 	// each lock a different mutex instead of contending on one global lock.
 	// The total tracked window is preserved; each shard holds a slice of it.
@@ -194,18 +220,23 @@ type config struct {
 type multi []string
 
 type peer struct {
-	ID           string               `json:"node_id"`
-	Public       string               `json:"public_key"`
-	NAT          string               `json:"nat_type"`
-	Role         string               `json:"role"`
-	Endpoint     string               `json:"endpoint"`
-	Capacity     int                  `json:"capacity"`
-	MeshIP       string               `json:"mesh_ip"`
-	Name         string               `json:"name,omitempty"`
-	Routes       []routeAdvertisement `json:"routes,omitempty"`
-	DNSRecords   []dnsRecord          `json:"dns_records,omitempty"`
-	last         net.Addr
-	lastRX       time.Time
+	ID         string               `json:"node_id"`
+	Public     string               `json:"public_key"`
+	NAT        string               `json:"nat_type"`
+	Role       string               `json:"role"`
+	Endpoint   string               `json:"endpoint"`
+	Capacity   int                  `json:"capacity"`
+	MeshIP     string               `json:"mesh_ip"`
+	Name       string               `json:"name,omitempty"`
+	Routes     []routeAdvertisement `json:"routes,omitempty"`
+	DNSRecords []dnsRecord          `json:"dns_records,omitempty"`
+	last       net.Addr
+	lastRX     time.Time
+	// lastRXAddr is the raw most recent source address a packet arrived from,
+	// kept separately from last (which carries LAN/WAN send-target policy). The
+	// data path compares against it to decide whether a frame really came from
+	// a new address worth re-routing through touch().
+	lastRXAddr   net.Addr
 	lastLAN      *net.UDPAddr
 	lastLANRX    time.Time
 	lastPathLAN  bool      // the most recent datagram arrived from a local address
@@ -220,6 +251,11 @@ type peer struct {
 	discovered        time.Time
 	up                bool
 	rttMS             float64
+	// rttBaseMS is a min-filter baseline of rttMS: the lowest RTT the peer has
+	// shown recently, drifting up slowly so a genuinely slower path can become
+	// the new normal. Send pacing engages when rttMS rises well above this
+	// baseline (a queue building up), which a stable cable link never does.
+	rttBaseMS float64
 	// lossEMA is the smoothed keepalive probe loss in [0,1]. It feeds the
 	// telemetry Loss report and survives topology refreshes like rttMS.
 	lossEMA float64
@@ -327,6 +363,14 @@ type peerSnap struct {
 	hex      string   // same ID as a string, interned on the snapshot miss
 	aead     cipher.AEAD
 	openAAD  []byte // associated data for datagrams sealed by that peer
+}
+
+// srcAddrEntry is one slot of the data-path source-address cache. The address
+// is copied on store so the cache never aliases a receive buffer that the
+// next datagram reuses.
+type srcAddrEntry struct {
+	idBin [16]byte     // peer node ID as it appears on the wire
+	addr  *net.UDPAddr // last source address observed for that peer
 }
 type reassembly struct {
 	totalBytes int
@@ -473,7 +517,18 @@ type node struct {
 	framePool     sync.Pool
 	deliverQueues []chan deliverFrame
 	fastPeerSnap  atomic.Pointer[peerSnap] // one-entry open-side cipher cache
-	stats         fastStats
+	// fastAddrCache backs mobile recovery: the data path learns a peer's new
+	// source address from its first authenticated frame after a handover,
+	// without waiting for the next keepalive. Lock-free reads on the hot path.
+	fastAddrCache [fastAddrShards]atomic.Pointer[srcAddrEntry]
+	// Send-pacing state, written by the linkHealth tick and the sender and read
+	// lock-free. paceRateBits/paceDemandBits hold math.Float64bits.
+	paced            atomic.Bool
+	paceRateBits     atomic.Uint64
+	paceDemandBits   atomic.Uint64
+	paceEngageStreak atomic.Int32
+	paceCleanStreak  atomic.Int32
+	stats            fastStats
 
 	topologyRefreshMu   sync.Mutex
 	topologyRefreshNext time.Time
