@@ -330,7 +330,10 @@ func (n *node) usable(p *peer) bool {
 }
 func (n *node) send(p protocol.Packet) bool {
 	hop, q := n.nextHop(p.Destination)
-	if !n.usable(q) {
+	// nextHop returns a usable peer or nil, so the primary hop needs no second
+	// usability check; only the precomputed alternate does. One clock read less
+	// per data packet on the send path.
+	if q == nil {
 		// The primary hop is unusable: try the precomputed alternate path
 		// while route recomputation catches up, instead of dropping.
 		hop, q = n.fallbackHop(p.Destination)
@@ -407,7 +410,6 @@ func (n *node) startFastWorkers(ctx context.Context) {
 		workers = min(workers, 2)
 	}
 	workers = min(workers, 16)
-	n.fastPool.New = func() any { return make([]byte, maxFastFrame) }
 	// One queue per worker, selected by source node ID (see fastQueueIndex):
 	// every frame from a peer drains through one worker in arrival order.
 	// A single shared queue let two workers decrypt the same flow at the same
@@ -426,8 +428,11 @@ func (n *node) startFastWorkers(ctx context.Context) {
 					if !ok {
 						return
 					}
-					n.fast(frame.data, frame.addr)
-					n.fastPool.Put(frame.data[:maxFastFrame])
+					// fast() reports whether the frame buffer moved into a
+					// delivery queue; only unpromoted buffers come back here.
+					if !n.fast(frame.data, frame.addr) {
+						n.returnFrame(frame.data)
+					}
 				}
 			}
 		}(queue)
@@ -441,7 +446,6 @@ func (n *node) startDeliverWorker(ctx context.Context) {
 	}
 	workers = max(1, min(workers, 16))
 	n.deliverQueues = make([]chan deliverFrame, workers)
-	n.deliverPool.New = func() any { return make([]byte, maxTUN) }
 	for i := range n.deliverQueues {
 		// Per-flow queues preserve packet order inside a flow while different
 		// flows drain on different workers. A dedicated depth (not the shared
@@ -456,7 +460,7 @@ func (n *node) startDeliverWorker(ctx context.Context) {
 					return
 				case frame := <-queue:
 					n.deliver(frame.source, frame.data)
-					n.deliverPool.Put(frame.data[:maxTUN])
+					n.returnFrame(frame.owner)
 					// Keep per-socket/TUN ordering while draining work already queued.
 					// This avoids returning to select (and an unnecessary scheduler
 					// decision) for every packet during a receive burst.
@@ -464,7 +468,7 @@ func (n *node) startDeliverWorker(ctx context.Context) {
 						select {
 						case frame := <-queue:
 							n.deliver(frame.source, frame.data)
-							n.deliverPool.Put(frame.data[:maxTUN])
+							n.returnFrame(frame.owner)
 						default:
 							i = 15
 						}
@@ -474,10 +478,30 @@ func (n *node) startDeliverWorker(ctx context.Context) {
 		}()
 	}
 }
-func (n *node) enqueueDeliver(source string, data []byte) {
+
+// returnFrame hands a data-plane buffer back to the shared pool. The cap check
+// keeps a buffer that is smaller than a frame (only reachable when a caller
+// drives the fast path with an externally owned buffer) from poisoning the
+// pool's buffer size.
+func (n *node) returnFrame(buf []byte) {
+	if cap(buf) >= maxFastFrame {
+		n.framePool.Put(buf[:maxFastFrame])
+	}
+}
+
+// deliverPacket routes one decrypted IP packet to its flow queue. When owner is
+// nil the packet is copied into a pooled buffer first; when owner is non-nil it
+// is a pooled frame buffer that the queue takes over and returns to the pool
+// after delivery, and data must point inside it and stay valid until then.
+// The result reports whether the queue accepted the packet. When it returns
+// false the caller keeps ownership of owner (if any) and must return it to the
+// pool itself; deliverPacket never returns a buffer on the false path, so a
+// worker that both checks the result and returns its own buffer cannot double-
+// return one.
+func (n *node) deliverPacket(source string, data []byte, owner []byte) bool {
 	if len(n.deliverQueues) == 0 || len(data) < 20 || len(data) > maxTUN {
 		n.stats.deliveryDrops.Add(1)
-		return
+		return false
 	}
 	// Keep packets from one IPv4 flow on one worker. This permits parallel TUN
 	// writes without reordering TCP/UDP packets within a flow.
@@ -492,15 +516,23 @@ func (n *node) enqueueDeliver(source string, data []byte) {
 		}
 	}
 	queue := n.deliverQueues[int(flow%uint32(len(n.deliverQueues)))]
-	owned := n.deliverPool.Get().([]byte)[:len(data)]
-	copy(owned, data)
+	if owner == nil {
+		copied := n.framePool.Get().([]byte)[:len(data)]
+		copy(copied, data)
+		data, owner = copied, copied
+	}
 	select {
-	case queue <- deliverFrame{source: source, data: owned}:
+	case queue <- deliverFrame{source: source, data: data, owner: owner}:
+		return true
 	default:
-		n.deliverPool.Put(owned[:maxTUN])
 		n.stats.deliveryDrops.Add(1)
 		n.debugf("drop IP packet from %s: TUN queue full", source[:8])
+		return false
 	}
+}
+
+func (n *node) enqueueDeliver(source string, data []byte) {
+	n.deliverPacket(source, data, nil)
 }
 func (n *node) deliverQueueUsage() (length, capacity int) {
 	for _, queue := range n.deliverQueues {
@@ -568,22 +600,22 @@ func (n *node) enqueueFast(data []byte, addr *net.UDPAddr) {
 		return
 	}
 	// ReadBatch reuses its buffers after this call. Copy only fast packets into
-	// a bounded pool so workers can decrypt in parallel without retaining the
-	// 60 KiB control-plane receive buffers.
+	// the shared frame pool so workers can decrypt in parallel without retaining
+	// the 60 KiB control-plane receive buffers.
 	queues := n.fastQueues
 	if len(queues) == 0 {
 		n.stats.queueDrops.Add(1)
 		n.stats.rxQueueDrops.Add(1)
 		return
 	}
-	owned := n.fastPool.Get().([]byte)[:len(data)]
+	owned := n.framePool.Get().([]byte)[:len(data)]
 	copy(owned, data)
 	select {
 	case queues[n.fastQueueIndex(data, addr)] <- fastFrame{data: owned, addr: addr}:
 	default:
 		// UDP has no backpressure. A bounded queue makes overload a visible
 		// packet drop instead of an unbounded allocation or stalled receiver.
-		n.fastPool.Put(owned[:maxFastFrame])
+		n.returnFrame(owned)
 		n.stats.queueDrops.Add(1)
 		n.stats.rxQueueDrops.Add(1)
 		n.debugf("drop fast frame from %s: worker queue full", addr)

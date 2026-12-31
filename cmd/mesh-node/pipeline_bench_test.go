@@ -67,7 +67,7 @@ func newBenchNode(id *protocol.Identity, tun *benchTUN, meshIP netip.Addr, conn 
 	}
 	var as4 [4]byte = meshIP.As4()
 	n.meshIPv4.Store(binary.BigEndian.Uint32(as4[:]))
-	n.sendPool.New = func() any { return make([]byte, maxFastFrame) }
+	n.framePool.New = func() any { return make([]byte, maxFastFrame) }
 	return n
 }
 

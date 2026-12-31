@@ -659,8 +659,7 @@ func (n *node) sendIP(dst string, p []byte) bool {
 	nonceSize := aead.NonceSize()
 	plainAt := fastHeader + nonceSize
 	plainSize := 12 + len(p)
-	buffer := n.sendPool.Get().([]byte)
-	defer n.sendPool.Put(buffer[:maxFastFrame])
+	buffer := n.framePool.Get().([]byte)
 	pkt := buffer[:plainAt+plainSize]
 	copy(pkt, fastMagic)
 	pkt[4] = protocol.DefaultTTL
@@ -668,6 +667,7 @@ func (n *node) sendIP(dst string, p []byte) bool {
 	copy(pkt[21:37], target[:])
 	copy(pkt[37:49], packetID[:])
 	if e = nonces.NextInto(pkt[fastHeader:plainAt]); e != nil {
+		n.returnFrame(buffer)
 		return false
 	}
 	// Fragment ID and index remain zero. Count=1 takes the receiver's optimized
@@ -679,8 +679,10 @@ func (n *node) sendIP(dst string, p []byte) bool {
 	pkt = aead.Seal(pkt[:plainAt], pkt[fastHeader:plainAt], pkt[plainAt:], fastAAD(aadBuffer[:0], aad, packetID[:]))
 	// Local TUN traffic can apply backpressure to the kernel rather than
 	// discard encrypted packets when the UDP sender momentarily falls behind.
-	// Relay traffic still uses the nonblocking sendFast path.
-	return n.sendFastMode(dst, pkt, true)
+	// Relay traffic still uses the nonblocking sendFast path. The owned frame
+	// skips the send queue's copy: on success the queued sender returns the
+	// buffer to the pool, on any failure sendFastOwned does.
+	return n.sendFastOwned(dst, pkt, true)
 }
 func (n *node) deliver(src string, p []byte) {
 	if n.tun == nil || len(p) < 20 || len(p) > maxTUN || p[0]>>4 != 4 {

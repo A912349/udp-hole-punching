@@ -361,6 +361,11 @@ type fastFrame struct {
 type deliverFrame struct {
 	source string
 	data   []byte
+	// owner is the pooled buffer the delivery worker returns to the pool after
+	// delivering data. It equals data unless the receive path handed its frame
+	// buffer over without copying, in which case data points inside owner and
+	// must not outlive it.
+	owner []byte
 }
 type outboundDatagram struct {
 	conn    *net.UDPConn
@@ -461,13 +466,14 @@ type node struct {
 	fastQueues         []chan fastFrame
 	udpSendQueue       chan outboundDatagram
 	udpSendDone        <-chan struct{}
-	udpSendPool        sync.Pool
-	fastPool           sync.Pool
-	sendPool           sync.Pool
-	deliverQueues      []chan deliverFrame
-	deliverPool        sync.Pool
-	fastPeerSnap       atomic.Pointer[peerSnap] // one-entry open-side cipher cache
-	stats              fastStats
+	// framePool backs every data-plane buffer: receive frames, outbound frames
+	// and delivery frames all cycle through it. One pool lets a buffer move
+	// between pipeline stages by ownership instead of by copying, and stops one
+	// pool starving while another accumulates borrowed buffers.
+	framePool     sync.Pool
+	deliverQueues []chan deliverFrame
+	fastPeerSnap  atomic.Pointer[peerSnap] // one-entry open-side cipher cache
+	stats         fastStats
 
 	topologyRefreshMu   sync.Mutex
 	topologyRefreshNext time.Time

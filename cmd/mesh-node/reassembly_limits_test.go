@@ -20,7 +20,7 @@ func BenchmarkReassemblyTwoFragments(b *testing.B) {
 		reassembly:    make(map[string]*reassembly),
 		deliverQueues: []chan deliverFrame{make(chan deliverFrame, 1)},
 	}
-	n.deliverPool.New = func() any { return make([]byte, maxTUN) }
+	n.framePool.New = func() any { return make([]byte, maxFastFrame) }
 	first, second := testFragment(0, 2, 600), testFragment(1, 2, 600)
 	now := time.Now()
 	b.ReportAllocs()
@@ -30,7 +30,7 @@ func BenchmarkReassemblyTwoFragments(b *testing.B) {
 		n.acceptIPFragmentAt("source", first, now)
 		n.acceptIPFragmentAt("source", second, now)
 		frame := <-n.deliverQueues[0]
-		n.deliverPool.Put(frame.data[:maxTUN])
+		n.returnFrame(frame.owner)
 	}
 }
 
@@ -39,7 +39,7 @@ func TestReassemblyAcceptsExactMTUOutOfOrder(t *testing.T) {
 		reassembly:    make(map[string]*reassembly),
 		deliverQueues: []chan deliverFrame{make(chan deliverFrame, 1)},
 	}
-	n.deliverPool.New = func() any { return make([]byte, maxTUN) }
+	n.framePool.New = func() any { return make([]byte, maxFastFrame) }
 	first := testFragment(0, 2, 600)
 	second := testFragment(1, 2, maxTUN-600)
 	first[12] = 0x45

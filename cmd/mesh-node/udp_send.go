@@ -1,4 +1,3 @@
-
 package main
 
 import (
@@ -39,7 +38,7 @@ func (n *node) enqueueUDP(frame outboundDatagram, wait bool) bool {
 	if wait {
 		select {
 		case <-n.udpSendDone:
-			n.udpSendPool.Put(frame.data[:maxFastFrame])
+			n.returnFrame(frame.data)
 			return false
 		default:
 		}
@@ -47,7 +46,7 @@ func (n *node) enqueueUDP(frame outboundDatagram, wait bool) bool {
 		case n.udpSendQueue <- frame:
 			return true
 		case <-n.udpSendDone:
-			n.udpSendPool.Put(frame.data[:maxFastFrame])
+			n.returnFrame(frame.data)
 			return false
 		}
 	}
@@ -55,7 +54,7 @@ func (n *node) enqueueUDP(frame outboundDatagram, wait bool) bool {
 	case n.udpSendQueue <- frame:
 		return true
 	default:
-		n.udpSendPool.Put(frame.data[:maxFastFrame])
+		n.returnFrame(frame.data)
 		n.stats.queueDrops.Add(1)
 		n.stats.txQueueDrops.Add(1)
 		return false
@@ -65,7 +64,6 @@ func (n *node) enqueueUDP(frame outboundDatagram, wait bool) bool {
 func (n *node) startUDPSender(ctx context.Context) {
 	n.udpSendDone = ctx.Done()
 	n.udpSendQueue = make(chan outboundDatagram, udpSendQueueSize)
-	n.udpSendPool.New = func() any { return make([]byte, maxFastFrame) }
 	go func() {
 		writers := make(map[*net.UDPConn]udpBatchWriter)
 		batch := make([]outboundDatagram, 0, udpSendBatchSize)
@@ -119,7 +117,7 @@ func (n *node) startUDPSender(ctx context.Context) {
 				delete(grouped, conn)
 			}
 			for i := range batch {
-				n.udpSendPool.Put(batch[i].data[:maxFastFrame])
+				n.returnFrame(batch[i].data)
 			}
 		}
 	}()

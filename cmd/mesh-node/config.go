@@ -384,7 +384,7 @@ func newNode(c config) (*node, error) {
 		_ = conn.Close()
 		return nil, fmt.Errorf("initialize packet ID sequence: %w", e)
 	}
-	n.sendPool.New = func() any { return make([]byte, maxFastFrame) }
+	n.framePool.New = func() any { return make([]byte, maxFastFrame) }
 	for _, v := range c.allows {
 		if v != "" {
 			if len(n.allow) == 1 {

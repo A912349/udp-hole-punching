@@ -534,17 +534,23 @@ func (n *node) handleLegacyIPFragment(source string, sealed map[string]string) {
 	if err != nil {
 		return
 	}
-	n.acceptIPFragment(source, plain)
+	n.acceptIPFragment(source, plain, nil)
 }
-func (n *node) acceptIPFragment(source string, plain []byte) {
+
+// acceptIPFragment routes one decrypted fragment to delivery. owner, when
+// non-nil, is the pooled frame buffer plain points into: the delivery queue
+// takes it over and returns it to the pool after delivery, which saves the
+// copy the reassembly and legacy paths pay. The result reports whether the
+// caller's buffer was consumed by the queue.
+func (n *node) acceptIPFragment(source string, plain []byte, owner []byte) bool {
 	// The current sender emits one fragment for every packet up to maxTUN.
 	// Avoid a mutex, a clock read, reassembly bookkeeping and a goroutine per
 	// packet on this overwhelmingly common path.
 	if len(plain) >= 12 && binary.BigEndian.Uint16(plain[8:10]) == 0 && binary.BigEndian.Uint16(plain[10:12]) == 1 {
-		n.enqueueDeliver(source, plain[12:])
-		return
+		return n.deliverPacket(source, plain[12:], owner)
 	}
 	n.acceptIPFragmentAt(source, plain, time.Now())
+	return false
 }
 func (n *node) acceptIPFragmentAt(source string, plain []byte, now time.Time) {
 	if len(plain) < 12 || len(plain)-12 > maxTUN {
@@ -612,8 +618,8 @@ func (n *node) acceptIPFragmentAt(source string, plain []byte, now time.Time) {
 		return
 	}
 	// Assemble into a buffer the node keeps instead of allocating one per
-	// datagram: this runs under n.mu, so reuse is safe, and enqueueDeliver
-	// copies out of it into its own deliverPool buffer.
+	// datagram: this runs under n.mu, so reuse is safe, and deliverPacket
+	// copies out of it into its own pooled buffer.
 	if n.reassemblyScratch == nil {
 		n.reassemblyScratch = make([]byte, 0, maxTUN)
 	}
@@ -656,10 +662,10 @@ func fastAAD(dst, peerAAD, packetID []byte) []byte {
 	dst = append(dst, peerAAD...)
 	return append(dst, packetID...)
 }
-func (n *node) fast(data []byte, a *net.UDPAddr) {
+func (n *node) fast(data []byte, a *net.UDPAddr) bool {
 	if len(data) < fastHeader+28 || len(data) > maxFastFrame {
 		n.debugf("drop fast frame from %s: invalid size (%d bytes)", a, len(data))
-		return
+		return false
 	}
 	ttl := int(data[4])
 	// Pre-allocate hex buffers on the stack — no heap allocation per packet.
@@ -669,7 +675,7 @@ func (n *node) fast(data []byte, a *net.UDPAddr) {
 	copy(packetID[:], data[37:49])
 	if ttl < 1 || ttl > protocol.DefaultTTL {
 		n.debugf("drop fast frame from %s: invalid TTL or duplicate", srcHex[:8])
-		return
+		return false
 	}
 	// Control packets refresh the endpoint and liveness. Updating it on every
 	// data packet only adds a contended lock and a clock read to the fast path.
@@ -681,40 +687,64 @@ func (n *node) fast(data []byte, a *net.UDPAddr) {
 			data[4]--
 			n.sendFast(string(dstHex[:]), data)
 		}
-		return
+		return false
 	}
 	aead, aad, srcID, e := n.fastPeerAEAD(srcHex)
 	if e != nil {
 		n.debugf("drop fast frame from %s: %v", srcHex[:8], e)
-		return
+		return false
 	}
 	var aadBuffer [77]byte // 32-byte hex IDs + ':' + 12-byte packet ID
 	// Decrypt straight over the ciphertext: the plaintext is 16 bytes shorter
 	// than the sealed ciphertext+tag region this worker's buffer already owns,
 	// so an empty slice taken at the ciphertext start has exactly enough room
 	// for cipher.AEAD to overwrite it in place and the receive path takes no
-	// fresh allocation per packet (the buffer goes back to fastPool at return).
+	// fresh allocation per packet. The buffer goes back to the pool with the
+	// worker unless delivery took it over (see the return below).
 	plainAt := fastHeader + aead.NonceSize()
 	plain, e := protocol.OpenBytesInto(data[plainAt:plainAt], aead, data[fastHeader:], fastAAD(aadBuffer[:0], aad, packetID[:]))
 	if e != nil {
 		n.debugf("drop fast frame from %s: decrypt failed: %v", srcHex[:8], e)
-		return
+		return false
 	}
 	if !n.rememberFast(packetID) {
-		return
+		return false
 	}
 	n.debugf("fast frame from %s received (%d bytes encrypted)", srcHex[:8], len(data))
-	n.acceptIPFragment(srcID, plain)
+	// The single-fragment case hands the worker's own frame buffer to the
+	// delivery queue instead of copying it; the worker then leaves the buffer
+	// alone and the delivery worker returns it to the pool after writing TUN.
+	return n.acceptIPFragment(srcID, plain, data)
 }
 func (n *node) sendFast(dst string, data []byte) bool {
-	return n.sendFastMode(dst, data, false)
+	return n.sendFrame(dst, data, false, false)
 }
 func (n *node) sendFastMode(dst string, data []byte, wait bool) bool {
+	return n.sendFrame(dst, data, wait, false)
+}
+
+// sendFastOwned sends data whose backing buffer was taken from framePool.
+// Ownership moves with the datagram: the send queue consumes it and the sender
+// (or returnFrame on any failure path here) gives the buffer back afterwards,
+// so the hot TUN send path pays no copy of its own.
+func (n *node) sendFastOwned(dst string, data []byte, wait bool) bool {
+	return n.sendFrame(dst, data, wait, true)
+}
+
+func (n *node) sendFrame(dst string, data []byte, wait, owned bool) bool {
 	_, p := n.nextHop(dst)
-	if !n.usable(p) {
+	// nextHop already guarantees a usable peer or nil; only a fallback hop
+	// needs its own usability check, so the common path saves a clock read.
+	if p == nil {
 		_, p = n.fallbackHop(dst)
+		if !n.usable(p) {
+			p = nil
+		}
 	}
-	if !n.usable(p) {
+	if p == nil {
+		if owned {
+			n.returnFrame(data)
+		}
 		n.debugf("fast send to %s: no usable route", dst[:8])
 		return false
 	}
@@ -723,19 +753,34 @@ func (n *node) sendFastMode(dst string, data []byte, wait bool) bool {
 		var e error
 		a, e = net.ResolveUDPAddr("udp", p.Endpoint)
 		if e != nil {
+			if owned {
+				n.returnFrame(data)
+			}
 			n.debugf("fast send to %s: invalid endpoint %q: %v", dst[:8], p.Endpoint, e)
 			return false
 		}
 	}
 	conn := n.connForPeer(p.ID)
-	address := a.(*net.UDPAddr)
+	address, ok := a.(*net.UDPAddr)
+	if !ok || conn == nil {
+		if owned {
+			n.returnFrame(data)
+		}
+		return false
+	}
 	if n.udpSendQueue == nil {
 		_, e := conn.WriteToUDP(data, address)
+		if owned {
+			n.returnFrame(data)
+		}
 		return e == nil
 	}
-	owned := n.udpSendPool.Get().([]byte)[:len(data)]
-	copy(owned, data)
-	return n.enqueueUDP(outboundDatagram{conn: conn, data: owned, address: address}, wait)
+	if !owned {
+		copied := n.framePool.Get().([]byte)[:len(data)]
+		copy(copied, data)
+		data = copied
+	}
+	return n.enqueueUDP(outboundDatagram{conn: conn, data: data, address: address}, wait)
 }
 func (n *node) isTUNBroadcast(addr netip.Addr) bool {
 	if addr == ipv4LimitedBroadcast {
