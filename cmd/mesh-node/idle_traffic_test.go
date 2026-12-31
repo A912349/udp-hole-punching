@@ -36,6 +36,9 @@ func TestHelloSkipsHealthyPeerButKeepsPing(t *testing.T) {
 	n.neighbors[neighbor.ID] = neighbor
 	n.pings = make(map[string]pingProbe)
 	mac := benchMACKey(t, id, neighborID)
+	// A healthy peer with a KNOWN AES capability is skipped: PING must be the
+	// first datagram, proving helloAll did not enqueue an unnecessary HELLO.
+	n.peerAES[neighborID.ID] = false
 	n.helloAll()
 	// PING is still sent with no added delay. It must be the first datagram,
 	// proving helloAll did not enqueue an unnecessary HELLO for a healthy peer.
@@ -62,6 +65,12 @@ func TestHelloSkipsHealthyPeerButKeepsPing(t *testing.T) {
 		}
 	}
 	readType("PING")
+	// A healthy peer whose capability is UNKNOWN (e.g. right after a restart)
+	// still gets a HELLO: the capability only travels in HELLO/HELLO_ACK, and
+	// skipping the peer would strand the two nodes on different cipher suites.
+	delete(n.peerAES, neighborID.ID)
+	n.helloAll()
+	readType("HELLO")
 	neighbor.lastRX = time.Now().Add(-linkTimeout - time.Second)
 	n.helloAll()
 	readType("HELLO")

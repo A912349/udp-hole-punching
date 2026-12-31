@@ -126,26 +126,36 @@ func (n *node) detectEndpoint() (string, string, error) {
 	defer n.udpReadMu.Unlock()
 	return stunEndpoint(n.currentUDPConn(), n.handleDatagram, n.c.bootstrapDNS...)
 }
-func (n *node) helloAll() {
+
+type helloTarget struct {
+	id           string
+	observed     *net.UDPAddr
+	declared     string
+	skipDeclared bool
+}
+
+// helloTargets selects the peers a HELLO sweep should reach. Usable peers are
+// normally skipped -- PING/PONG maintain their paths and learn rebinding --
+// but a peer whose AES capability is unknown is targeted even when usable.
+// The capability cache is memory-only, so after a restart every peer is
+// unknown, and PING/PONG never carry the flag. Skipping usable peers, which
+// 15-25 s keepalives keep usable, would strand the restarted node sealing
+// with the fallback cipher while the peer seals with the negotiated one; the
+// peer then drops every fast frame silently and the data path stays broken
+// while the control plane looks healthy.
+func (n *node) helloTargets(now time.Time) []helloTarget {
 	n.mu.RLock()
-	type helloTarget struct {
-		id           string
-		observed     *net.UDPAddr
-		declared     string
-		skipDeclared bool
-	}
 	targets := make([]helloTarget, 0, len(n.neighbors))
 	for id, peer := range n.neighbors {
-		// PING/PONG already maintains healthy paths and learns rebinding.
-		// HELLO is still sent on startup, to stale peers and by edge retries.
-		if n.usable(peer) {
+		_, aesKnown := n.peerAES[id]
+		if n.usable(peer) && aesKnown {
 			continue
 		}
 		target := helloTarget{id: id, declared: peer.Endpoint}
 		if address, ok := peer.last.(*net.UDPAddr); ok {
 			target.observed = &net.UDPAddr{IP: append(net.IP(nil), address.IP...), Port: address.Port, Zone: address.Zone}
 		}
-		if freshLAN(peer, time.Now()) && n.sameNAT(peer) {
+		if freshLAN(peer, now) && n.sameNAT(peer) {
 			// The LAN path is confirmed working (traffic received) and both
 			// nodes share one external IP: a duplicate HELLO to the declared
 			// public endpoint would only hairpin through the NAT device.
@@ -154,7 +164,11 @@ func (n *node) helloAll() {
 		targets = append(targets, target)
 	}
 	n.mu.RUnlock()
-	for _, target := range targets {
+	return targets
+}
+
+func (n *node) helloAll() {
+	for _, target := range n.helloTargets(time.Now()) {
 		packet := protocol.NewPacket("HELLO", n.id.ID, target.id, map[string]any{"public_key": n.id.Public, "aes": hwAES})
 		if target.observed != nil {
 			n.sendToAddress(packet, target.observed)

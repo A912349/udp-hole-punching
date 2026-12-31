@@ -449,6 +449,33 @@ func (n *node) setPeerAesCapable(id string, capable bool) {
 	}
 }
 
+// renegotiateAesCapable forgets a peer's cached AES capability after an AEAD
+// open failure and immediately asks for a fresh HELLO exchange. A decrypt
+// failure on a framed packet usually means the two endpoints disagree on the
+// cipher suite: one of them restarted, lost the memory-only capability cache,
+// and the HELLO re-exchange never ran because the peer still looked usable.
+// Forgetting the capability makes this node fall back to ChaCha20-Poly1305 --
+// which the peer's own stale state also selects -- so the data path recovers
+// at once, and the HELLO/HELLO_ACK round re-syncs both suites. The HELLO goes
+// out only on the known->unknown transition so a burst of undecryptable frames
+// cannot amplify into a packet storm; peers that stay unknown are picked up by
+// the periodic helloAll sweep.
+func (n *node) renegotiateAesCapable(id string) {
+	n.mu.Lock()
+	_, known := n.peerAES[id]
+	delete(n.peerAES, id)
+	var observed *net.UDPAddr
+	if peer := n.neighbors[id]; peer != nil {
+		if address, ok := peer.last.(*net.UDPAddr); ok {
+			observed = &net.UDPAddr{IP: append(net.IP(nil), address.IP...), Port: address.Port, Zone: address.Zone}
+		}
+	}
+	n.mu.Unlock()
+	if known && observed != nil {
+		n.sendToAddress(protocol.NewPacket("HELLO", n.id.ID, id, map[string]any{"public_key": n.id.Public, "aes": hwAES}), observed)
+	}
+}
+
 func (n *node) peerAEAD(id string) (cipher.AEAD, []byte, error) {
 	cached, _, e := n.peerCrypto(id)
 	if e != nil {
@@ -705,6 +732,10 @@ func (n *node) fast(data []byte, a *net.UDPAddr) bool {
 	plain, e := protocol.OpenBytesInto(data[plainAt:plainAt], aead, data[fastHeader:], fastAAD(aadBuffer[:0], aad, packetID[:]))
 	if e != nil {
 		n.debugf("drop fast frame from %s: decrypt failed: %v", srcHex[:8], e)
+		// An AEAD failure on a framed packet usually means the two endpoints
+		// disagree on the cipher suite (one restarted and lost the memory-only
+		// capability cache). Re-negotiate instead of dropping forever.
+		n.renegotiateAesCapable(string(srcHex[:]))
 		return false
 	}
 	if !n.rememberFast(packetID) {
